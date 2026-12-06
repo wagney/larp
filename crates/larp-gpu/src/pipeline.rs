@@ -329,6 +329,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    porto_e21probe::translated(ns, made_here); // porto: E21's probe (LARP_E21_PROBE)
     t.as_ref()
 }
 

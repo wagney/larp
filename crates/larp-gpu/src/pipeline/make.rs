@@ -126,6 +126,11 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let _e21 = porto_e21probe::make_scope(|| porto_e21probe::Make { // porto: E21's probe (LARP_E21_PROBE)
+            kind: if self.base.is_some() { "quad" } else if self.computes() { "compute" } else if self.shaders.iter().any(|s| s.stage == "mesh") { "mesh" } else { "graphics" }, // porto:
+            key: self.key.clone(), shaders: format!("{:?}", self.shaders), thread: crate::host::thread_id(), frame: crate::frame::current(), // porto:
+            steady: STEADY_WORLD_FRAMES.load(Ordering::Relaxed) >= STEADY_WORLD_THRESHOLD, // porto:
+        }); // porto:
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
@@ -384,6 +389,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // Already queued on REQUESTED for background workers; skip blocking
             // wait_for() in steady open-world gameplay so new geometry/decal/prop
             // PSOs compile asynchronously without freezing the frame.
+            porto_e21probe::async_skipped(); // porto: E21's probe (LARP_E21_PROBE): a draw skipped here
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -558,6 +564,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    porto_e21probe::waited(&p.key, waited); // porto: E21's probe (LARP_E21_PROBE)
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
@@ -747,6 +754,7 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+    let _e21 = porto_e21probe::drawing(); // porto: E21's probe (LARP_E21_PROBE)
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
@@ -1045,6 +1053,7 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
+                    porto_e21probe::load_done(); // porto: E21's probe (LARP_E21_PROBE)
                     tracing::info!(
                         made,
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),

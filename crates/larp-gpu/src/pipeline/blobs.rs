@@ -365,6 +365,7 @@ fn read(name: &str) -> Found {
         }
     };
     COUNTS.read.add(began.elapsed());
+    porto_e21probe::blob_read(began.elapsed()); // porto: E21's probe (LARP_E21_PROBE)
     found
 }
 
@@ -475,6 +476,7 @@ pub(crate) fn pipeline(
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
+                    porto_e21probe::driver(true, created.elapsed()); // porto: E21's probe (LARP_E21_PROBE)
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -520,6 +522,7 @@ pub(crate) fn pipeline(
         create(None)?
     };
     COUNTS.without[kind].add(created.elapsed());
+    porto_e21probe::driver(false, created.elapsed()); // porto: E21's probe (LARP_E21_PROBE)
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -566,6 +569,7 @@ enum Job {
 
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    porto_e21probe::blob_queued(); // porto: E21's probe (LARP_E21_PROBE)
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

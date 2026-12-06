@@ -13,6 +13,8 @@ anyhow.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
+# porto: E21's counters-only probe (LARP_E21_PROBE), moesuito-dev/porto#608.
+porto-e21probe = { path = "../porto-e21probe" }
 
 [lints]
 workspace = true
