@@ -7,8 +7,8 @@ How `moesuito-dev/larp` follows [gamingwithhomie/larp](https://github.com/gaming
 | Branch | What it is | Who writes to it |
 |---|---|---|
 | `main` | Upstream's AMD release plus our work. Every change arrives by PR. | PR merges only (the maintainer) |
-| `upstream-amd` | Mirror of upstream's last official AMD release (tag `vX.Y.Z-amd`, on upstream's `amd-test`). | The sync, fast-forward only |
-| `upstream-nvidia` | Mirror of upstream's last official release (tag `vX.Y.Z`, on upstream's `main`). | The sync, fast-forward only |
+| `upstream-amd` | Mirror of the last upstream AMD release the sync has taken (tag `vX.Y.Z-amd`, on upstream's `amd-test`). | The sync, fast-forward only |
+| `upstream-nvidia` | Mirror of the last upstream release the sync has taken (tag `vX.Y.Z`, on upstream's `main`). | The sync, fast-forward only |
 | `upstream-pr/<n>-<slug>` | An upstream PR brought in before upstream merges it (below). | Its PR |
 
 - The mirrors are **never** committed to, rebased or force-pushed. They only move forward, to the next release tag.
@@ -25,7 +25,7 @@ git fetch upstream --tags
 
 ## At each official release
 
-We sync at release tags only, not at every push to `amd-test`: a tag is what upstream ships and tests. Upstream merges a release batch into `amd-test` before it tags it (on 2026-12-06, `amd-test` had "Merge main (v1.1.7 batch)" and no `v1.1.7-amd` tag yet): wait for the tag. Below, `X.Y.Z` is the new release.
+We sync at release tags only, not at every push to `amd-test`: a tag is what upstream ships and tests. Upstream merges a release batch into `amd-test` before it tags it, so between releases `amd-test` normally leads the newest `-amd` tag and a sync taken then would land commits upstream has not released yet: wait for the tag. Below, `X.Y.Z` is the new release.
 
 ### 1. Check the tags
 

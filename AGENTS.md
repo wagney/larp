@@ -6,8 +6,8 @@ How to contribute (branches, PRs, the gates, the asset policy): [`CONTRIBUTING.m
 
 ## What lives here
 
-- **`main`:** upstream's latest official AMD release (`vX.Y.Z-amd`, upstream branch `amd-test`) plus our work. It started at `v1.1.6-amd` (`b7ab1fd`).
-- **`upstream-amd`, `upstream-nvidia`:** mirrors of upstream's last official releases. Never commit to them.
+- **`main`:** the last upstream AMD release the sync has taken (`vX.Y.Z-amd`, upstream branch `amd-test`) plus our work. It started at `v1.1.6-amd` (`b7ab1fd`).
+- **`upstream-amd`, `upstream-nvidia`:** mirrors of the last upstream releases the sync has taken. Never commit to them.
 - **`shaders/replace/`:** larp's replacement shaders, HLSL derived from the game's shaders. Allowed **only** in this private fork, and kept so that upstream merges stay clean. Nothing derived from the game goes anywhere else, here or in any other repository, issue, site, stream or chat.
 - **License:** GPL-3.0-or-later, like larp and Porto. Keep larp's notices and authorship.
 
@@ -71,4 +71,4 @@ cargo xtask policy --staged        # over the index (what the hook runs)
 cargo xtask policy --commits origin/main..HEAD   # over every file version of a branch
 ```
 
-**What an NVIDIA machine runs, until the one build lands.** `main` is upstream's AMD line: it is not meant to run on an NVIDIA card today. An NVIDIA runner taking a task's rows builds our fork's `upstream-nvidia`, the mirror of upstream's last official release (the two mirrors are in [`docs/fork/SYNC.md`](docs/fork/SYNC.md)) — not `main`. The row declares this NVIDIA route per Porto's ADR 0044, with the PR's commits on the test arm only. The mirror and `main` are not on the same upstream release, so a pair read across both vendors does not share a base; the row gives the pinned SHA, the mirror's and not `main`'s. Within one vendor the control is that same base without the PR, so the two arms differ only by the PR. The mirror moves when the syncs land, and this line moves with it. This goes away when the one build lands ([`docs/fork/v19-plan.md`](docs/fork/v19-plan.md)).
+**What an NVIDIA machine runs, until the one build lands.** `main` is upstream's AMD line: it is not meant to run on an NVIDIA card today. An NVIDIA runner taking a task's rows builds our fork's `upstream-nvidia`, the mirror of the last upstream release the sync has taken (the two mirrors are in [`docs/fork/SYNC.md`](docs/fork/SYNC.md)) — not `main`. The row declares this NVIDIA route per Porto's ADR 0044, with the PR's commits on the test arm only. The mirror and `main` are not on the same upstream release, so a pair read across both vendors does not share a base; the row gives the pinned SHA, the mirror's and not `main`'s. Within one vendor the control is that same base without the PR, so the two arms differ only by the PR. The mirror moves when the syncs land, and this line moves with it. This goes away when the one build lands ([`docs/fork/v19-plan.md`](docs/fork/v19-plan.md)).
