@@ -1099,6 +1099,7 @@ impl Presenting {
         }
         if ran {
             self.present();
+            porto_fgpace::presented(shown == Shown::Kept); // porto: V22's pacing (LARP_V22_FG_PACING)
         }
     }
 
@@ -1524,6 +1525,7 @@ pub(crate) fn present(
         let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
         p.interval = (p.interval + step) / 2;
     }
+    if let Some(interval) = porto_fgpace::arrived(now) { p.interval = interval; } // porto: V22, the interval of the last nine arrivals (LARP_V22_FG_PACING)
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -1784,6 +1786,15 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    // porto: V22 (LARP_V22_FG_PACING): the first generated frame waits too, shown by the pacer at its time.
+    if let Some(first) = porto_fgpace::first_at(now, p.interval / (each + 1)) { // porto:
+        p.anchor = pace_from_made().then_some((p.sent, first)); // porto:
+        let shown = (0..each as usize).map(Shown::Generated).chain([Shown::Kept]); // porto:
+        p.waiting.extend(porto_fgpace::times(first, p.interval / (each + 1), each).zip(shown)); // porto:
+        drop(presenting); // porto:
+        WAITING.notify_one(); // porto:
+        return true; // porto:
+    } // porto:
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1857,9 +1868,10 @@ fn pacer() {
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
+                let mut presenting = porto_fgpace::spin_to(presenting, at, || held(&PRESENTING)); // porto: V22, the last 2 ms spun without the lock
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    WAITING.wait_timeout(presenting, porto_fgpace::sleep(at - now)).unwrap_or_else(|e| e.into_inner()).0 // porto: V22's sleep (larp's `at - now` when off)
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
