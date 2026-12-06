@@ -76,7 +76,7 @@ cargo xtask gates
 
 ### Where `amd-test` differs from upstream `main`
 
-Upstream's AMD branch is its `main` plus its own commits. At `v1.1.6` / `v1.1.6-amd`, `upstream-nvidia..upstream-amd` is 24 commits in 26 files, and `upstream-nvidia` is an ancestor of `upstream-amd`:
+Upstream's AMD branch is its `main` plus its own commits. At `v1.1.6` / `v1.1.6-amd`, `upstream-nvidia..upstream-amd` is 24 commits in 26 files; at `v1.1.7` / `v1.1.7-amd`, 27 commits in the same 26 files. In both, `upstream-nvidia` is an ancestor of `upstream-amd`:
 
 ```sh
 git diff --name-status origin/upstream-nvidia origin/upstream-amd
@@ -118,8 +118,9 @@ git diff --name-status origin/upstream-nvidia origin/upstream-amd
 |---|---|---|---|---|
 | 2026-12-06 | `v1.1.5-amd` (`1992ff7`) → `v1.1.6-amd` (`b7ab1fd`) | Rehearsal on a throwaway local branch: `v1.1.5-amd` plus the fork's own files, then step 1 (the four ancestry checks, with the `v1.1.5` tags standing in for the mirrors) and step 3 (`git merge --no-ff v1.1.6-amd`). Step 2 was not pushed. | None, as the table above expected: none of our files is touched by the release except `Cargo.lock`, which merged cleanly. | `cargo check --locked --workspace` and the policy (tree, and every commit of the release) on the merge result; see moesuito-dev/larp#2. |
 | 2026-12-06 | `main` + `upstream-pr/424-perf-wave-2` → upstream `amd-test` `c8bffe4` (untagged, the v1.1.7 batch) | Preview only, not a release: checks that the early-brought #424 and our files merge with what comes next. | None. | Not run. |
+| 2026-12-06 | `main` (`9440290`, on `v1.1.6-amd` + #424 + our PRs) → `v1.1.7-amd` (`84bf995`; `v1.1.7` is `84241f6`) | First real sync. Step 1: the four ancestry checks pass. Step 2: `upstream-amd` `b7ab1fd..84bf995` and `upstream-nvidia` `c048b3a..84241f6` (fast-forward pushes), tags `v1.1.7-amd` and `v1.1.7` pushed. Step 3: `git merge --no-ff v1.1.7-amd` on `sync/v1.1.7-amd`. Step 4: `subrender_table.rs` is untouched by the release; V5's view, sampler, heap-delta and null-descriptor globals (`+0x75e7390..+0x75e75a0`) are outside every `TABLES` row (the nearest, `slot_staging_srvs`, starts at `+0x75e75a0`). The release does not contain upstream #424, so `upstream-pr/424-perf-wave-2` stays. | None. `dlssfg.rs` (V22) and `xmem.rs` are untouched by the release; `crates/larp-gpu/Cargo.toml` gained one `windows` feature line beside our `porto-fgpace` line; `Cargo.lock` unchanged. | `cargo xtask gates --base fork/main`, all 8 pass, in a machine-turn; see the sync PR. |
 
-The first real sync (the next `-amd` tag) adds its row here.
+The next sync adds its row here.
 
 ## Bringing an upstream PR in early
 
