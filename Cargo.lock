@@ -504,6 +504,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "porto-mesh"
+version = "0.1.0"
+
+[[package]]
+name = "porto-mesh-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "porto-mesh",
+ "windows",
+]
+
+[[package]]
 name = "porto-model"
 version = "0.1.0"
 dependencies = [
