@@ -187,7 +187,8 @@ try {
         $pinState.Existed -and (Test-Path -LiteralPath $pinState.BackupPath) -and
         $pinnedText -match 'frame_generation = off' -and $pinnedText -match 'upscaler = fsr' -and
         $pinnedText -match 'upscaler_mode = performance' -and $pinnedText -match 'resolution = 3840x2160' -and
-        $pinnedText -match 'rt_directional_shadows = default' -and $pinnedText -match 'bvh_quality = default'
+        $pinnedText -match 'rt_directional_shadows = default' -and $pinnedText -match 'bvh_quality = default' -and
+        $pinnedText -match 'reflex = off'
     )
     Exit-PinnedSettingsIni $pinState
     Check 'Exit-PinnedSettingsIni: restores exact original settings.ini and removes backup' (
@@ -364,7 +365,7 @@ try {
     # --- 6. control.cmd dry run with stand-in executables -----------------------------------------------------
     $cmdLogs = Join-Path $tmp 'cmd-logs'
     $saved = @{}
-    foreach ($k in 'HARNESS_BINARY', 'HARNESS_GAME', 'HARNESS_LOGS', 'HARNESS_CACHE_DIR', 'HARNESS_DATA_DIR', 'HARNESS_WORKDIR', 'HARNESS_SHADER_REPLACE', 'HARNESS_FSR_PATH', 'HARNESS_DLSS_PATH', 'HARNESS_SHA', 'HARNESS_SWITCHES', 'HARNESS_CONSOLE', 'HARNESS_NOTE', 'LARP_BIN_DIR', 'LARP_SHADER_DIR', 'LARP_DLSS_PATH', 'LARP_FSR_PATH', 'LARP_M99_STALE') {
+    foreach ($k in 'HARNESS_BINARY', 'HARNESS_GAME', 'HARNESS_LOGS', 'HARNESS_CACHE_DIR', 'HARNESS_DATA_DIR', 'HARNESS_WORKDIR', 'HARNESS_SHADER_REPLACE', 'HARNESS_FSR_PATH', 'HARNESS_DLSS_PATH', 'HARNESS_FRAME_RATE', 'HARNESS_REFLEX', 'HARNESS_SHA', 'HARNESS_SWITCHES', 'HARNESS_CONSOLE', 'HARNESS_NOTE', 'LARP_BIN_DIR', 'LARP_SHADER_DIR', 'LARP_DLSS_PATH', 'LARP_FSR_PATH', 'LARP_M99_STALE') {
         $saved[$k] = [Environment]::GetEnvironmentVariable($k)
     }
     try {
@@ -375,7 +376,7 @@ try {
         Set-Content -LiteralPath $exit7 -Encoding ascii -Value "@echo off`r`necho fake-exit-7`r`nexit /b 7"
         $env:HARNESS_BINARY = $stand; $env:HARNESS_GAME = $stand; $env:HARNESS_LOGS = $cmdLogs; $env:HARNESS_WORKDIR = $tmp
         $env:HARNESS_CACHE_DIR = 'X:\bench-cache'; $env:HARNESS_DATA_DIR = 'X:\bench-data'
-        $env:HARNESS_FSR_PATH = ''; $env:HARNESS_DLSS_PATH = ''
+        $env:HARNESS_FSR_PATH = ''; $env:HARNESS_DLSS_PATH = ''; $env:HARNESS_FRAME_RATE = ''; $env:HARNESS_REFLEX = ''
         $env:HARNESS_SHA = 'c19ab54'; $env:HARNESS_NOTE = 'unit-test'; $env:HARNESS_CONSOLE = ''; $env:HARNESS_SWITCHES = ''
         $env:LARP_BIN_DIR = 'X:\bin'; $env:LARP_SHADER_DIR = 'X:\nonexistent-shader-dir'
         $env:LARP_DLSS_PATH = 'X:\bin\dlss'; $env:LARP_FSR_PATH = $fakeFsrDir; $env:LARP_M99_STALE = '1'
@@ -416,6 +417,7 @@ try {
         & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
         $rcUpscalerOff = $LASTEXITCODE
         $env:HARNESS_SWITCHES = ''; $env:HARNESS_FSR_PATH = $fakeFsrDir; $env:HARNESS_DLSS_PATH = 'X:\override\dlss'
+        $env:HARNESS_FRAME_RATE = '30'; $env:HARNESS_REFLEX = 'on'
         & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
         $rcHarnessFsrOverride = $LASTEXITCODE
 
@@ -431,6 +433,7 @@ try {
             $h1 -contains 'LARP_UPSCALER_SCALE=0.5' -and
             $h1 -contains 'LARP_RESOLUTION=3840x2160' -and
             $h1 -contains 'LARP_FRAME_RATE=60' -and
+            $h1 -contains 'LARP_REFLEX=off' -and
             $h1 -contains 'LARP_LANGUAGE=en' -and
             $h1 -contains 'LARP_CACHE_DIR=X:\bench-cache' -and
             $h1 -contains 'LARP_DATA_DIR=X:\bench-data' -and
@@ -454,6 +457,10 @@ try {
             $rcUpscalerOff -eq 0 -and $rcHarnessFsrOverride -eq 0 -and
             $h6 -contains "LARP_FSR_PATH=$fakeFsrDir" -and $h6 -contains 'LARP_DLSS_PATH=X:\override\dlss'
         ) "unset=$rcMissingFsrUnset dll=$rcMissingFsrDll off=$rcUpscalerOff ov=$rcHarnessFsrOverride"
+        Check 'control.cmd: HARNESS_FRAME_RATE and HARNESS_REFLEX override the pinned 60 and off' (
+            $h6 -contains 'LARP_FRAME_RATE=30' -and $h6 -contains 'LARP_REFLEX=on' -and
+            -not ($h6 -contains 'LARP_FRAME_RATE=60') -and -not ($h6 -contains 'LARP_REFLEX=off')
+        ) ($h6 -join "`n")
     } finally {
         foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
     }
@@ -466,6 +473,7 @@ try {
         $ctrlSettings['LARP_UPSCALER_SCALE'] -eq '0.5' -and
         $ctrlSettings['LARP_RESOLUTION'] -eq '3840x2160' -and
         $ctrlSettings['LARP_FRAME_RATE'] -eq '60' -and
+        $ctrlSettings['LARP_REFLEX'] -eq 'off' -and
         $ctrlSettings['LARP_LANGUAGE'] -eq 'en' -and
         $ctrlSettings['LARP_CONSOLE'] -eq 'series-x'
     )
@@ -478,6 +486,15 @@ try {
     $mPath = Write-WarmManifest -CacheDir $cacheDir -Source 'unit-test' -Settings $runSw -Command 'LARP_PRELOAD=1 larp run' -Task 'warm'
     Check 'WarmSettings: writes manifest and matches same settings' ((Test-Path $mPath) -and (Get-WarmVerdict $cacheDir $runSw) -match 'warmed with this run''s settings')
     Check 'WarmSettings: flags differing settings' ((Get-WarmVerdict $cacheDir (Get-RunSettings 'LARP_V16_OPT=0')) -match 'differs in LARP_V16_OPT')
+    $paced = Get-RunSettings 'LARP_V16_OPT=1;LARP_FRAME_RATE=30;LARP_REFLEX=on'
+    Check 'WarmSettings: the frame limit and Reflex leave the hash (pacing, not pipelines)' ((Get-SettingsHash $paced) -eq (Get-SettingsHash $runSw))
+    Check 'WarmSettings: a warm at 60/off serves a run at -FrameRate 30 -Reflex on' ((Get-WarmVerdict $cacheDir $paced) -match 'warmed with this run''s settings')
+    $oldCache = Join-Path $tmp 'cache-old'
+    New-Item -ItemType Directory -Force -Path $oldCache | Out-Null
+    $oldSettings = [ordered]@{}; foreach ($k in $runSw.Keys) { if ($k -ne 'LARP_REFLEX') { $oldSettings[$k] = $runSw[$k] } }
+    $oldDoc = [ordered]@{ entries = @([ordered]@{ at = '2026-12-01T00:00:00Z'; task = 'warm'; command = 'old'; source = 'control'; hash = 'beforepacing'; settings = $oldSettings }) }
+    [System.IO.File]::WriteAllText((Join-Path $oldCache 'warm-settings.json'), ($oldDoc | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+    Check 'WarmSettings: a manifest written before the pacing rule (no LARP_REFLEX, older hash) still matches' ((Get-WarmVerdict $oldCache $runSw) -match 'warmed with this run''s settings')
 
     # --- 8. sysmem-sampler.ps1 live offline test --------------------------------------------------------------
     $memCsv = Join-Path $tmp 'mem.csv'; $memStop = "$memCsv.stop"; $memReady = "$memCsv.ready"

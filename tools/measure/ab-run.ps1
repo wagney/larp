@@ -49,6 +49,8 @@ param(
     [string]$Game = '',
     [string]$FsrPath = '',
     [string]$DlssPath = '',
+    [ValidateSet(30, 40, 60, 120, 240)][int]$FrameRate = 60,
+    [ValidateSet('off', 'on', 'boost')][string]$Reflex = 'off',
     [string]$Sha = '',
     [string]$Note = '',
     [string]$ScenesFile = '',
@@ -119,6 +121,8 @@ if ($DryRun) {
     Write-Host "  CacheDir   : $(if ($cfg.CacheDir) { $cfg.CacheDir } else { '(UNSET - required by control.cmd)' })"
     Write-Host "  DataDir    : $(if ($cfg.DataDir) { $cfg.DataDir } else { '(UNSET - required by control.cmd)' })"
     Write-Host "  FsrPath    : $dryFsr"
+    Write-Host "  FrameRate  : $FrameRate (the game's frame limit, ADR 0054)"
+    Write-Host "  Reflex     : $Reflex"
     Write-Host "  Scene      : $Scene (canonical: $(if ($sceneDef.AliasOf) { $sceneDef.AliasOf } else { $Scene }))"
     Write-Host "  Console    : $Console (frame generation off)"
     Write-Host "  Condition  : $(Format-ConditionChoice $condChoice)"
@@ -155,6 +159,7 @@ if (-not $member) {
     if ($Game) { $forward += @('-Game', $Game) }
     if ($FsrPath) { $forward += @('-FsrPath', $FsrPath) }
     if ($DlssPath) { $forward += @('-DlssPath', $DlssPath) }
+    $forward += @('-FrameRate', $FrameRate, '-Reflex', $Reflex)
     if ($Sha) { $forward += @('-Sha', $Sha) }
     if ($Note) { $forward += @('-Note', $Note) }
     if ($ScenesFile) { $forward += @('-ScenesFile', $ScenesFile) }
@@ -220,6 +225,7 @@ while ($queue.Count -gt 0) {
     if ($Game) { $runArgs += @('-Game', $Game) }
     if ($FsrPath) { $runArgs += @('-FsrPath', $FsrPath) }
     if ($DlssPath) { $runArgs += @('-DlssPath', $DlssPath) }
+    $runArgs += @('-FrameRate', $FrameRate, '-Reflex', $Reflex)
     if ($Sha) { $runArgs += @('-Sha', $Sha) }
     if ($ScenesFile) { $runArgs += @('-ScenesFile', $ScenesFile) }
     if ($ScenesDir) { $runArgs += @('-ScenesDir', $ScenesDir) }

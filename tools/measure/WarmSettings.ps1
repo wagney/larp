@@ -16,6 +16,15 @@ $script:WarmFileSettings = @(
 )
 $script:WarmManifestName = 'warm-settings.json'
 
+# Pacing settings: they change when frames are made, never which pipelines the title asks for, so a
+# warm made at one value serves a run at any other. They stay in the settings a warm job runs with
+# and in the manifest, but are left out of the hash and the comparison. LARP_FRAME_RATE sets the
+# frame interval and the game clock's least step (crates/larp-game/src/settings.rs, key frame_rate);
+# LARP_REFLEX is the driver's sleep mode (crates/larp-gpu/src/reflex.rs). A run's -FrameRate or
+# -Reflex override (auto-run.ps1, HARNESS_FRAME_RATE and HARNESS_REFLEX in control.cmd) is therefore
+# not threaded into Get-RunSettings: whatever value it set, the warm verdict is the same.
+$script:WarmPacingSettings = @('LARP_FRAME_RATE', 'LARP_REFLEX')
+
 # Literal LARP_* settings defined in control.cmd (excluding paths and %...% expansions).
 function Get-ControlSettings([string]$Path = (Join-Path $PSScriptRoot 'control.cmd')) {
     $s = [ordered]@{}
@@ -56,14 +65,14 @@ function Get-EnvSettings($Environment) {
 }
 
 function Get-SettingsHash($Settings) {
-    $text = (@($Settings.Keys | Sort-Object | ForEach-Object { "$_=$($Settings[$_])" }) -join "`n")
+    $text = (@($Settings.Keys | Where-Object { $_ -notin $script:WarmPacingSettings } | Sort-Object | ForEach-Object { "$_=$($Settings[$_])" }) -join "`n")
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try { $h = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)) } finally { $sha.Dispose() }
     (-join ($h | ForEach-Object { $_.ToString('x2') })).Substring(0, 12)
 }
 
 function Compare-Settings($A, $B) {
-    $names = @(@($A.Keys) + @($B.Keys) | Sort-Object -Unique)
+    $names = @(@($A.Keys) + @($B.Keys) | Where-Object { $_ -notin $script:WarmPacingSettings } | Sort-Object -Unique)
     @($names | Where-Object { -not ($A.Contains($_) -and $B.Contains($_) -and "$($A[$_])" -ceq "$($B[$_])") })
 }
 
@@ -113,7 +122,7 @@ function Write-WarmManifest([string]$CacheDir, [string]$Source, $Settings, [stri
     $hash = Get-SettingsHash $Settings
     $entries = [System.Collections.Generic.List[object]]::new()
     foreach ($e in @(Read-WarmManifest $CacheDir)) {
-        if ($e.Hash -ne $hash) {
+        if (@(Compare-Settings $e.Settings $Settings).Count) {
             $entries.Add([ordered]@{ at = $e.At; task = $e.Task; command = $e.Command; source = $e.Source; hash = $e.Hash; settings = $e.Settings })
         }
     }
@@ -148,7 +157,9 @@ function Get-WarmVerdict([string]$CacheDir, $RunSettings) {
     $all = @(Read-WarmManifest $CacheDir)
     if (-not $all.Count) { return "no warm manifest ($script:WarmManifestName) in ${CacheDir}: settings used to warm the cache are unknown" }
     $runHash = Get-SettingsHash $RunSettings
-    $same = $all | Where-Object { $_.Hash -eq $runHash } | Select-Object -Last 1
+    # By settings, not by the stored hash: an entry written while the pacing settings were still hashed
+    # matches a run that differs from it only in them.
+    $same = $all | Where-Object { -not @(Compare-Settings $_.Settings $RunSettings).Count } | Select-Object -Last 1
     if ($same) { return "warmed with this run's settings ($runHash, $($same.Source), $($same.At))" }
     $near = $null; $diff = @()
     foreach ($e in $all) {

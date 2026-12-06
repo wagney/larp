@@ -39,6 +39,8 @@ param(
     [string]$Game = '',
     [string]$FsrPath = '',
     [string]$DlssPath = '',
+    [ValidateSet(30, 40, 60, 120, 240)][int]$FrameRate = 60,
+    [ValidateSet('off', 'on', 'boost')][string]$Reflex = 'off',
     [string]$Sha = '',
     [string]$Note = '',
     [string]$ScenesFile = '',
@@ -83,6 +85,8 @@ if ($DryRun) {
     Write-Host "  CacheDir    : $(if ($cfg.CacheDir) { $cfg.CacheDir } else { '(UNSET - required by control.cmd)' })"
     Write-Host "  DataDir     : $(if ($cfg.DataDir) { $cfg.DataDir } else { '(UNSET - required by control.cmd)' })"
     Write-Host "  FsrPath     : $dryFsr"
+    Write-Host "  FrameRate   : $FrameRate (the game's frame limit, ADR 0054)"
+    Write-Host "  Reflex      : $Reflex"
     Write-Host "  SmokeKind   : $SmokeKind (${measureSec} s, shots every ${shotEverySec} s -> contact sheet ${sheetCount} tiles)"
     Write-Host "  Scene       : $Scene (canonical: $(if ($sceneDef.AliasOf) { $sceneDef.AliasOf } else { $Scene }))"
     Write-Host "  Console     : $Console (frame generation off)"
@@ -136,6 +140,7 @@ if ($CheckInert -and -not $inertLogPath) {
     if ($Game) { $inertArgs += @('-Game', $Game) }
     if ($FsrPath) { $inertArgs += @('-FsrPath', $FsrPath) }
     if ($DlssPath) { $inertArgs += @('-DlssPath', $DlssPath) }
+    $inertArgs += @('-FrameRate', $FrameRate, '-Reflex', $Reflex)
     if ($Sha) { $inertArgs += @('-Sha', $Sha) }
     if ($ScenesFile) { $inertArgs += @('-ScenesFile', $ScenesFile) }
     if ($ScenesDir) { $inertArgs += @('-ScenesDir', $ScenesDir) }
@@ -189,6 +194,7 @@ if ($Binary) { $smokeArgs += @('-Binary', $Binary) }
 if ($Game) { $smokeArgs += @('-Game', $Game) }
 if ($FsrPath) { $smokeArgs += @('-FsrPath', $FsrPath) }
 if ($DlssPath) { $smokeArgs += @('-DlssPath', $DlssPath) }
+$smokeArgs += @('-FrameRate', $FrameRate, '-Reflex', $Reflex)
 if ($Sha) { $smokeArgs += @('-Sha', $Sha) }
 if ($ScenesFile) { $smokeArgs += @('-ScenesFile', $ScenesFile) }
 if ($ScenesDir) { $smokeArgs += @('-ScenesDir', $ScenesDir) }

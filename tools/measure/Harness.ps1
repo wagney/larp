@@ -487,8 +487,9 @@ function Assert-ControlUpscalerReady([string]$Switches = '', [string]$FsrPath = 
 }
 
 # Pinned settings.ini matching M26 Measurement Rules (Series X, 4K, FSR performance 0.5, 60 fps cap,
-# FG off, hardware RT at Series X title default). Verified against crates/larp-game/src/settings.rs
-# and crates/larp-hle/src/settings/file.rs.
+# FG off, Reflex off, hardware RT at Series X title default). control.cmd's LARP_* variables win over
+# these keys, so a run's -FrameRate and -Reflex take effect through LARP_FRAME_RATE and LARP_REFLEX.
+# Verified against crates/larp-game/src/settings.rs and crates/larp-hle/src/settings/file.rs.
 function Get-PinnedSettingsIniText {
     @(
         '; Pinned by tools/measure/auto-run.ps1 for reproducible larp measurements (M26).'
@@ -500,6 +501,7 @@ function Get-PinnedSettingsIniText {
         'upscaler = fsr'
         'upscaler_mode = performance'
         'frame_generation = off'
+        'reflex = off'
         ''
         '[untested]'
         'bvh_quality = default'

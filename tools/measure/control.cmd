@@ -18,6 +18,8 @@ setlocal EnableExtensions EnableDelayedExpansion
 ::   HARNESS_SHADER_REPLACE  optional override for LARP_SHADER_REPLACE
 ::   HARNESS_FSR_PATH        optional override for LARP_FSR_PATH (required when LARP_UPSCALER=fsr)
 ::   HARNESS_DLSS_PATH       optional override for LARP_DLSS_PATH
+::   HARNESS_FRAME_RATE      the game's frame limit (default 60, ADR 0054): 30, 40, 60, 120 or 240
+::   HARNESS_REFLEX          NVIDIA Reflex (default off): off, on or boost
 ::   HARNESS_SHA             git SHA of the fork build, for the log header
 ::   HARNESS_NOTE            note line for the log header
 ::   HARNESS_CONSOLE         series-x (default) or series-s
@@ -63,14 +65,19 @@ set "LARP_DATA_DIR=%HARNESS_DATA_DIR%"
 set "NO_COLOR=1"
 
 :: Baseline measurement condition (M26 Measurement Rules, ADR 0004):
-:: Series X, 4K output, FSR performance (scale 0.5), 60 fps cap, FG off, English UI.
+:: Series X, 4K output, FSR performance (scale 0.5), 60 fps cap, FG off, Reflex off, English UI.
+:: larp turns Reflex on by default; on an NVIDIA card it would pace frames beside larp's own clock,
+:: so A/B rows pin it off (it switches itself off on AMD, where nvapi64.dll is absent).
 :: Hardware ray tracing stays at Series X title default via the pinned settings.ini written by auto-run.ps1.
 set "LARP_FRAME_GENERATION=off"
 set "LARP_UPSCALER=fsr"
 set "LARP_UPSCALER_SCALE=0.5"
 set "LARP_RESOLUTION=3840x2160"
 set "LARP_FRAME_RATE=60"
+set "LARP_REFLEX=off"
 set "LARP_LANGUAGE=en"
+if defined HARNESS_FRAME_RATE set "LARP_FRAME_RATE=%HARNESS_FRAME_RATE%"
+if defined HARNESS_REFLEX set "LARP_REFLEX=%HARNESS_REFLEX%"
 if defined HARNESS_SHADER_REPLACE set "LARP_SHADER_REPLACE=%HARNESS_SHADER_REPLACE%"
 if defined HARNESS_FSR_PATH set "LARP_FSR_PATH=%HARNESS_FSR_PATH%"
 if defined HARNESS_DLSS_PATH set "LARP_DLSS_PATH=%HARNESS_DLSS_PATH%"

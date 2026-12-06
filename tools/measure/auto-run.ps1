@@ -71,6 +71,8 @@ param(
     [string]$ShaderReplaceDir = '',
     [string]$FsrPath = '',
     [string]$DlssPath = '',
+    [ValidateSet(30, 40, 60, 120, 240)][int]$FrameRate = 60,
+    [ValidateSet('off', 'on', 'boost')][string]$Reflex = 'off',
     [string]$Switches = '',
     [int]$CompilerWaitSec = 900,
     [switch]$NoBootSample,
@@ -222,6 +224,8 @@ if ($control) {
     $env:HARNESS_SHADER_REPLACE = $cfg.ShaderReplaceDir
     $env:HARNESS_FSR_PATH = $effectiveFsrPath
     $env:HARNESS_DLSS_PATH = $effectiveDlssPath
+    $env:HARNESS_FRAME_RATE = [string]$FrameRate
+    $env:HARNESS_REFLEX = $Reflex
     $env:HARNESS_SWITCHES = $harnessSwitches
     $env:HARNESS_SHA = $Sha
     $env:HARNESS_CONSOLE = $consoleName

@@ -57,6 +57,7 @@ class TestSummarizeRun(unittest.TestCase):
         write_mem_csv: bool = True,
         mem_ts: tuple[str, str] = ("10:01:02", "10:01:08"),
         write_pm_csv: bool = False,
+        conditions: bool = True,
     ) -> Path:
         log = self.tmp / f"{name}.txt"
         lines = [
@@ -68,6 +69,9 @@ class TestSummarizeRun(unittest.TestCase):
         ]
         if env_lines:
             lines.extend(env_lines)
+        if conditions:  # the harness always declares both (control.cmd); a test that sets one keeps its value
+            given = {line.split("=", 1)[0] for line in env_lines or []}
+            lines.extend(f"{k}={v}" for k, v in (("LARP_FRAME_RATE", "60"), ("LARP_REFLEX", "off")) if k not in given)
         lines.extend(
             [
                 "==================",
@@ -536,6 +540,171 @@ class TestSummarizeRun(unittest.TestCase):
         self.assertIn("| Upscaler-mismatch runs (left out) | 0 | 1 |", out)
         self.assertIn("upscaler-mismatch", out)
         self.assertIn("noise", out)  # +2% on the three valid runs; the TAA2 run would have made it a gain
+
+    REFLEX_ON = (
+        "2026-12-06T10:00:09.000000Z  INFO larp_gpu::reflex: Reflex: low latency mode on; the update thread "
+        "sleeps before each game tick for as long as the driver says boost={boost}"
+    )
+
+    def test_reflex_states_against_the_asked_mode(self) -> None:
+        cases = [
+            # (asked, log lines, expected state, valid)
+            ("off", [], None, True),  # asked off, NVAPI never loaded: larp says nothing
+            ("off", ["2026-12-06T10:00:09.000000Z  INFO larp_gpu::reflex: Reflex: low latency mode off"], "off", True),
+            ("off", ["2026-12-06T10:00:09.000000Z  INFO larp_gpu::reflex: Reflex: not available: no nvapi64.dll"], "unavailable", True),
+            ("off", [self.REFLEX_ON.format(boost="false")], "on", False),
+            ("on", [self.REFLEX_ON.format(boost="false")], "on", True),
+            ("boost", [self.REFLEX_ON.format(boost="true")], "boost", True),
+            ("on", ["2026-12-06T10:00:09.000000Z  INFO larp_gpu::reflex: Reflex: not available: no nvapi64.dll"], "unavailable", False),
+        ]
+        for i, (asked, extra, state, valid) in enumerate(cases):
+            log = self._write_run(
+                f"reflex{i}", fps=25.0, env_lines=["LARP_FRAME_RATE=60", f"LARP_REFLEX={asked}"], extra_lines=extra
+            )
+            r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+            self.assertEqual(r.frame_rate, "60", i)
+            self.assertEqual(r.reflex_asked, asked, i)
+            self.assertEqual(r.reflex_state, state, i)
+            self.assertEqual(r.reflex_valid, valid, i)
+            self.assertEqual(any("reflex mismatch" in w for w in r.warnings), not valid, (i, r.warnings))
+
+    def test_ab_report_leaves_out_reflex_mismatch_and_prints_conditions(self) -> None:
+        env = ["LARP_FRAME_RATE=60", "LARP_REFLEX=off"]
+        off = [self._write_run(f"off{i}", fps=20.0, env_lines=env) for i in (1, 2, 3)]
+        on = [self._write_run(f"on{i}", fps=20.2, env_lines=env) for i in (1, 2, 3)]
+        on_reflex = self._write_run(
+            "on_reflex", fps=20.2, longest_ms=300.0, env_lines=env, extra_lines=[self.REFLEX_ON.format(boost="false")]
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(
+                ["--ab", "--markdown", "--off"]
+                + [f"{p}@10:01:00-10:01:15" for p in off]
+                + ["--on"]
+                + [f"{p}@10:01:00-10:01:15" for p in on + [on_reflex]]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("| Warm runs / total | 3/3 | 3/4 |", out)
+        self.assertIn("| Reflex-mismatch runs (left out) | 0 | 1 |", out)
+        self.assertIn("reflex-mismatch", out)
+        self.assertNotIn("ARMS DIFFER", out)
+        self.assertIn("Run conditions: ", out)
+        self.assertIn("on_reflex=frame limit 60, Reflex off (larp: on) [MISMATCH]", out)
+        self.assertIn("off1=frame limit 60, Reflex off (larp: no Reflex line)", out)
+        arm = sr.summarize_arm([sr.analyze_log(str(p), t_from="10:01:00", t_to="10:01:15") for p in on + [on_reflex]])
+        self.assertLess(arm["worst_ms"], 100.0)  # the Reflex run's 300 ms frame is not the arm's
+
+    def test_ab_report_says_when_the_arms_ran_under_different_conditions(self) -> None:
+        off = [self._write_run(f"off{i}", fps=30.0, env_lines=["LARP_FRAME_RATE=30", "LARP_REFLEX=off"]) for i in (1, 2, 3)]
+        on = [self._write_run(f"on{i}", fps=31.0, env_lines=["LARP_FRAME_RATE=60", "LARP_REFLEX=off"]) for i in (1, 2, 3)]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(
+                ["--ab", "--off"]
+                + [f"{p}@10:01:00-10:01:15" for p in off]
+                + ["--on"]
+                + [f"{p}@10:01:00-10:01:15" for p in on]
+            )
+        self.assertEqual(rc, sr.AB_NOT_COMPARABLE_RC)
+        out = buf.getvalue()
+        self.assertIn("ARMS DIFFER: frame limit off=30 on=60", out)
+        self.assertNotIn("Reflex off=", out)
+        self.assertNotIn("gain", out)
+        self.assertNotIn("noise", out)
+        self.assertIn("fps        : off=30.0  on=31.0  delta=- (not comparable)", out)
+
+    def test_ab_report_withholds_the_verdict_when_an_arm_mixes_frame_limits(self) -> None:
+        # The same two limits in both arms (30, 60, 60 each): the arms' sets of limits match, yet
+        # each arm's medians pool runs at 30 and at 60 (ADR 0054), so no verdict may be printed.
+        def arm(prefix: str, fps: float) -> list:
+            return [
+                self._write_run(f"{prefix}{i}", fps=fps, env_lines=[f"LARP_FRAME_RATE={rate}", "LARP_REFLEX=off"])
+                for i, rate in ((1, 30), (2, 60), (3, 60))
+            ]
+
+        off, on = arm("off", 30.0), arm("on", 42.0)
+        args = ["--off"] + [f"{p}@10:01:00-10:01:15" for p in off] + ["--on"] + [f"{p}@10:01:00-10:01:15" for p in on]
+        for markdown in (False, True):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = sr.main(["--ab"] + (["--markdown"] if markdown else []) + args)
+            self.assertEqual(rc, sr.AB_NOT_COMPARABLE_RC)
+            out = buf.getvalue()
+            self.assertIn("MIXED CONDITIONS: frame limit off=30/60 on=30/60", out)
+            self.assertNotIn("ARMS DIFFER", out)
+            self.assertNotIn("gain", out)
+            self.assertNotIn("40.0%", out)
+            self.assertNotIn("ok (>= 3 warm/arm)", out)
+            self.assertIn("not comparable", out)
+
+        # --json: the same refusal, said at the top level
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--ab", "--json"] + args)
+        self.assertEqual(rc, sr.AB_NOT_COMPARABLE_RC)
+        payload = json.loads(buf.getvalue())
+        self.assertFalse(payload["comparable"])
+        self.assertEqual(len(payload["condition_problems"]), 1)
+        self.assertTrue(payload["condition_problems"][0].startswith("MIXED CONDITIONS: frame limit off=30/60 on=30/60"))
+
+    def test_ab_report_needs_declared_conditions(self) -> None:
+        off = [self._write_run(f"off{i}", fps=30.0, conditions=False) for i in (1, 2, 3)]
+        on = [self._write_run(f"on{i}", fps=42.0, conditions=False) for i in (1, 2, 3)]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--ab", "--off"] + [f"{p}@10:01:00-10:01:15" for p in off] + ["--on"] + [f"{p}@10:01:00-10:01:15" for p in on])
+        self.assertEqual(rc, sr.AB_NOT_COMPARABLE_RC)
+        out = buf.getvalue()
+        self.assertIn("NOT DECLARED: frame limit off=? on=?", out)
+        self.assertIn("NOT DECLARED: Reflex off=? on=?", out)
+        self.assertNotIn("gain", out)
+
+    def test_a_run_from_before_the_pin_does_not_pool_with_new_runs(self) -> None:
+        # A log from before this harness has no LARP_FRAME_RATE or LARP_REFLEX line, and larp's
+        # Reflex default is on: pooled with new "off" runs, it would mix two pacing conditions.
+        old = self._write_run("on_old", fps=42.0, conditions=False, extra_lines=[self.REFLEX_ON.format(boost="false")])
+        off = [self._write_run(f"off{i}", fps=30.0) for i in (1, 2, 3)]
+        on = [self._write_run(f"on{i}", fps=42.0) for i in (1, 2)]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--ab", "--off"] + [f"{p}@10:01:00-10:01:15" for p in off] + ["--on"] + [f"{p}@10:01:00-10:01:15" for p in on + [old]])
+        self.assertEqual(rc, sr.AB_NOT_COMPARABLE_RC)
+        out = buf.getvalue()
+        self.assertIn("NOT DECLARED: frame limit off=60 on=60/?", out)
+        self.assertIn("NOT DECLARED: Reflex off=off on=?/off", out)
+        self.assertIn("on_old=frame limit not in the header, Reflex not in the header (larp: on)", out)
+        self.assertNotIn("gain", out)
+
+    def test_a_left_out_run_does_not_trip_the_conditions_check(self) -> None:
+        # A Reflex-mismatch run at another frame limit is in no number: the A/B stays comparable.
+        off = [self._write_run(f"off{i}", fps=30.0) for i in (1, 2, 3)]
+        on = [self._write_run(f"on{i}", fps=30.5) for i in (1, 2, 3)]
+        stray = self._write_run(
+            "on_stray", fps=60.0, env_lines=["LARP_FRAME_RATE=30"], extra_lines=[self.REFLEX_ON.format(boost="false")]
+        )
+        args = ["--off"] + [f"{p}@10:01:00-10:01:15" for p in off] + ["--on"] + [f"{p}@10:01:00-10:01:15" for p in on + [stray]]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--ab"] + args)
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertNotIn("MIXED CONDITIONS", out)
+        self.assertNotIn("ARMS DIFFER", out)
+        self.assertIn("(noise (< 5%))", out)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--ab", "--json"] + args)
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["comparable"])
+
+    def test_single_run_prints_its_conditions(self) -> None:
+        log = self._write_run("cond", fps=25.0, env_lines=["LARP_FRAME_RATE=60", "LARP_REFLEX=off"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main([f"{log}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Run conditions: frame limit 60, Reflex off (larp: no Reflex line) (1 run)", buf.getvalue())
 
     def test_upscaler_off_emits_no_mismatch_warning(self) -> None:
         log = self._write_run(

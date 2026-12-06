@@ -7,7 +7,7 @@ Adapted from `moesuito-dev/victory-native` (`tools/measure/` at commit `de82dc15
 1. Targets `larp.exe` while sharing the machine queue (`LockDir`) with `victory-native` and detecting both `larp` and `victory` processes so runs never overlap.
 2. Reads `larp_gpu::host` 5-second frame lines and `"times between presents"` reports.
 3. Sends `Shift` (`VK_LSHIFT` `0xA0`, scan `0x2A`, configurable via `-LoadKey`) as `larp`'s start-screen load key instead of `Enter` (`larp`'s `gameinput::host::keys` omits generic `0x10..=0x12` and polls `0xA0`/`0xA1`).
-4. Launches `larp.exe` via `control.cmd` with `NO_COLOR=1`, Series X profile, full pinned measurement settings (`LARP_FRAME_GENERATION=off`, `LARP_UPSCALER=fsr`, `LARP_UPSCALER_SCALE=0.5`, `LARP_RESOLUTION=3840x2160`, `LARP_FRAME_RATE=60`, `LARP_LANGUAGE=en`), explicit `LARP_CACHE_DIR` / `LARP_DATA_DIR` (refusing unset or `%LOCALAPPDATA%` paths), pre-flight verification of `amd_fidelityfx_loader_dx12.dll` when `LARP_UPSCALER=fsr`, fail-fast Administrator refusal before taking any lock, a pinned `settings.ini` (backed up and restored in `finally`), and arm `LARP_*` switches.
+4. Launches `larp.exe` via `control.cmd` with `NO_COLOR=1`, Series X profile, full pinned measurement settings (`LARP_FRAME_GENERATION=off`, `LARP_UPSCALER=fsr`, `LARP_UPSCALER_SCALE=0.5`, `LARP_RESOLUTION=3840x2160`, `LARP_FRAME_RATE=60`, `LARP_REFLEX=off`, `LARP_LANGUAGE=en`; the frame limit and NVIDIA Reflex can be changed per run with `-FrameRate` and `-Reflex`), explicit `LARP_CACHE_DIR` / `LARP_DATA_DIR` (refusing unset or `%LOCALAPPDATA%` paths), pre-flight verification of `amd_fidelityfx_loader_dx12.dll` when `LARP_UPSCALER=fsr`, fail-fast Administrator refusal before taking any lock, a pinned `settings.ini` (backed up and restored in `finally`), and arm `LARP_*` switches.
 
 ## Local machine setup (`harness.psd1`)
 
@@ -40,6 +40,14 @@ Create an **untracked** `harness.psd1` above your worktrees (or point `$env:HARN
 - An NVIDIA hardware runner taking a task's measurement rows builds the fork's `upstream-nvidia` branch (the mirror of the last upstream NVIDIA release taken by the sync), not `main`.
 - Apply the PR's commits on the test arm only, keeping `upstream-nvidia` without the PR as the control arm so both arms on that machine differ only by the PR.
 - Record the pinned `upstream-nvidia` SHA (not `main`'s) and declare the NVIDIA route in the runner row per Porto ADR 0044. Cross-vendor pairs do not share the same upstream release base.
+
+## Frame limit and NVIDIA Reflex, per run
+
+`auto-run.ps1`, `ab-run.ps1` and `smoke-pr.ps1` take `-FrameRate` (30, 40, 60, 120 or 240; default 60, ADR 0054) and `-Reflex` (`off`, `on` or `boost`; default `off`). They reach larp as `LARP_FRAME_RATE` and `LARP_REFLEX`, which win over the pinned `settings.ini`. larp turns Reflex on by default. On an NVIDIA card it would pace frames beside larp's own clock, so A/B rows pin it off; on AMD it switches itself off, because there is no `nvapi64.dll`.
+
+`summarize_run.py` prints both for every run: what was asked, and Reflex as larp gave it to the driver (its `Reflex: …` log line; none means off). A run whose Reflex is not the one asked for is marked `reflex-mismatch` and left out of its arm, like an `upscaler-mismatch` run. With Reflex asked `on` or `boost`, a run whose log has no `Reflex: …` line is also marked `reflex-mismatch`: that means larp did not say which mode it gave, not that it gave the wrong one. The runs behind an A/B's numbers (each arm's valid warm runs) must share one declared frame limit and one declared Reflex mode: rows at 30 and at 60 are never compared. The report starts with `ARMS DIFFER` when the two arms ran under different ones, `MIXED CONDITIONS` when an arm pools runs under more than one (for example, both arms at 30/60), and `NOT DECLARED` when a run's header does not say them. In each case it prints the arms' numbers with no delta and no gain, regression or noise verdict (`not comparable`), `--json` says `"comparable": false` with the reasons, and the exit code is 3. A run the arm leaves out (not warm, or a mismatch) neither trips nor clears this check.
+
+Neither setting changes which pipelines the title asks for, so the warm manifest (`WarmSettings.ps1`) leaves both out of its hash and its comparison: a warm made at 60 and off serves a run at any frame limit and Reflex mode, and an entry written before this rule still matches.
 
 ## Common commands
 

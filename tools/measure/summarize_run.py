@@ -15,6 +15,9 @@ lines (and optional PresentMon CSV), companion <log>.mem.csv memory/VRAM samples
 Usage:
   python -I -X utf8 tools/measure/summarize_run.py <log> [<log> ...] [--from HH:MM:SS] [--to HH:MM:SS]
   python -I -X utf8 tools/measure/summarize_run.py --ab --off <log>[@HH:MM:SS-HH:MM:SS] ... --on <log>[@HH:MM:SS-HH:MM:SS] ...
+
+Exit codes: 0 done; 2 usage error; 3 an A/B whose runs do not share one declared frame limit and one
+declared Reflex mode (ADR 0054): the report prints the numbers but no delta or verdict.
 """
 
 from __future__ import annotations
@@ -126,6 +129,19 @@ R_VRAM_LOG = re.compile(
 # Active LARP_* environment lines in control.cmd RUN HEADER:
 R_ENV_UPSCALER = re.compile(r"^LARP_UPSCALER=(.*)$")
 R_ENV_RESOLUTION = re.compile(r"^LARP_RESOLUTION=(.*)$")
+R_ENV_FRAME_RATE = re.compile(r"^LARP_FRAME_RATE=(.*)$")
+R_ENV_REFLEX = re.compile(r"^LARP_REFLEX=(.*)$")
+
+# NVIDIA Reflex as larp gave it to the driver (crates/larp-gpu/src/reflex.rs:186-240):
+#   "Reflex: low latency mode on; the update thread sleeps ... boost=false"   (on, or boost with boost=true)
+#   "Reflex: low latency mode off"
+#   "Reflex: not available: <why>"                                          (no nvapi64.dll: AMD, or none loaded)
+#   "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode ..."
+# With Reflex asked off and NVAPI never loaded, larp says nothing: no line means off.
+R_REFLEX_LOG = re.compile(
+    r"larp_gpu::reflex:\s+Reflex:\s+(low latency mode on|low latency mode off|not available|NvAPI_D3D_SetSleepMode refused)"
+)
+R_REFLEX_BOOST = re.compile(r"\bboost=(true|false)\b")
 
 # Upscaler FidelityFX context creation (crates/larp-gpu/src/dlss.rs:950-959):
 #   2026-12-06T10:37:10.962282Z  INFO larp_gpu::dlss: upscaler: the title made its FidelityFX context upscaler="FSR" flags=0x29 hdr=true depth_inverted=true auto_exposure=true max_render=1920x1080 max_upscale=3840x2160
@@ -141,6 +157,19 @@ R_UPSCALER_NOT_THERE = re.compile(
 )
 
 R_WINDOW_SPEC = re.compile(r"^(.*)@(\d{1,2}:\d{2}:\d{2})-(\d{1,2}:\d{2}:\d{2})$")
+
+
+def _normalize_reflex(raw: str) -> Optional[str]:
+    """Map LARP_REFLEX values (crates/larp-game/src/settings.rs, key "reflex") to off/on/boost."""
+    low = raw.strip().lower()
+    if not low:
+        return None
+    return {"0": "off", "1": "on", "2": "boost"}.get(low, low)
+
+
+def run_valid(r: "RunSummary") -> bool:
+    """A run measured the condition it asked for: its upscaler, output size and Reflex."""
+    return r.upscaler_valid and r.reflex_valid
 
 
 def _normalize_upscaler(raw: str) -> Optional[str]:
@@ -271,6 +300,10 @@ class RunSummary:
     max_render: Optional[str] = None
     max_upscale: Optional[str] = None
     upscaler_valid: bool = True
+    frame_rate: Optional[str] = None
+    reflex_asked: Optional[str] = None
+    reflex_state: Optional[str] = None
+    reflex_valid: bool = True
     sheet_path: str = ""
     warnings: List[str] = field(default_factory=list)
 
@@ -415,6 +448,28 @@ def analyze_log(
                 if m:
                     summary.asked_resolution = m.group(1).strip() or None
                     continue
+                m = R_ENV_FRAME_RATE.match(stripped)
+                if m:
+                    summary.frame_rate = m.group(1).strip() or None
+                    continue
+                m = R_ENV_REFLEX.match(stripped)
+                if m:
+                    summary.reflex_asked = _normalize_reflex(m.group(1))
+                    continue
+
+            m = R_REFLEX_LOG.search(line)
+            if m:
+                said = m.group(1)
+                if said == "low latency mode on":
+                    b = R_REFLEX_BOOST.search(line)
+                    summary.reflex_state = "boost" if b and b.group(1) == "true" else "on"
+                elif said == "low latency mode off":
+                    summary.reflex_state = "off"
+                elif said == "not available":
+                    summary.reflex_state = "unavailable"
+                else:
+                    summary.reflex_state = "refused"
+                continue
 
             m = R_UPSCALER_NOT_THERE.match(stripped)
             if m:
@@ -718,6 +773,21 @@ def analyze_log(
             f"but FidelityFX context max_upscale={summary.max_upscale} (max_render={summary.max_render})"
         )
 
+    # Reflex (crates/larp-gpu/src/reflex.rs): asked off, the run is valid unless larp turned it on;
+    # asked on or boost, only that mode answering counts (not on an AMD card, where it is unavailable).
+    if summary.reflex_asked in ("off", "on", "boost"):
+        state = summary.reflex_state
+        if summary.reflex_asked == "off":
+            ok = state in (None, "off", "unavailable", "refused")
+        else:
+            ok = state == summary.reflex_asked
+        if not ok:
+            summary.reflex_valid = False
+            summary.warnings.append(
+                f"reflex mismatch: requested LARP_REFLEX={summary.reflex_asked}, "
+                f"but larp's Reflex state was {state or 'not logged (off)'}"
+            )
+
     # Memory & local VRAM: prefer companion <log>.mem.csv, fallback to larp debug memory log lines.
     mem_path = Path(mem_csv_override) if mem_csv_override else p.with_suffix(".mem.csv")
     lv, pg, wg, mem_fell_back = _read_mem_csv(mem_path, w_from, w_to)
@@ -754,18 +824,53 @@ def analyze_log(
     return summary
 
 
+def arm_pool(runs: Sequence[RunSummary]) -> List[RunSummary]:
+    """The runs an arm's numbers come from: its valid warm runs, or its valid runs when none is warm."""
+    valid_runs = [r for r in runs if run_valid(r)]
+    warm_runs = [r for r in valid_runs if r.warm]
+    return warm_runs if warm_runs else valid_runs
+
+
+AB_NOT_COMPARABLE_RC = 3
+
+
+def ab_condition_problems(off_runs: Sequence[RunSummary], on_runs: Sequence[RunSummary]) -> List[str]:
+    """Why the arms are not comparable, empty when they are. The frame limit and the Reflex mode
+    asked for must be one declared value across the runs both arms' numbers come from (ADR 0054:
+    rows at 30 and at 60 are never compared). Comparing each arm's set of values would miss two arms
+    that both mix the same values (30/60 and 30/60). A run an arm leaves out (not warm, or a
+    mismatch) is in no number, so it neither trips nor clears the check."""
+    off_pool, on_pool = arm_pool(off_runs), arm_pool(on_runs)
+    if not off_pool or not on_pool:
+        return []  # an arm with no run to count has no numbers to compare (its verdicts read n/a)
+    problems: List[str] = []
+    for label, attr in (("frame limit", "frame_rate"), ("Reflex", "reflex_asked")):
+        off_v = sorted({getattr(r, attr) or "?" for r in off_pool})
+        on_v = sorted({getattr(r, attr) or "?" for r in on_pool})
+        text = f"{label} off={'/'.join(off_v)} on={'/'.join(on_v)}"
+        if "?" in off_v or "?" in on_v:
+            problems.append(f"NOT DECLARED: {text}: a run's header does not say its {label}")
+        elif len(off_v) > 1 or len(on_v) > 1:
+            problems.append(f"MIXED CONDITIONS: {text}: an arm's numbers pool runs under different conditions")
+        elif off_v != on_v:
+            problems.append(f"ARMS DIFFER: {text}: the arms ran under different conditions")
+    return problems
+
+
 def summarize_arm(runs: Sequence[RunSummary]) -> Dict[str, object]:
     # A run whose upscaler or output size is not the one asked for (upscaler_valid False: larp fell
     # back to the title's own TAA2, or another upscaler or size answered) measured another condition:
     # it is left out of the arm's numbers and of its warm count, like a not-warm run.
-    valid_runs = [r for r in runs if r.upscaler_valid]
+    # The same holds for a run whose NVIDIA Reflex is not the one asked for (reflex_valid False).
+    valid_runs = [r for r in runs if run_valid(r)]
     warm_runs = [r for r in valid_runs if r.warm]
-    pool = warm_runs if warm_runs else valid_runs
+    pool = arm_pool(runs)
     return {
         "total_runs": len(runs),
         "warm_runs": len(warm_runs),
         "not_warm_runs": len([r for r in runs if not r.warm]),
-        "upscaler_mismatch_runs": len(runs) - len(valid_runs),
+        "upscaler_mismatch_runs": len([r for r in runs if not r.upscaler_valid]),
+        "reflex_mismatch_runs": len([r for r in runs if r.upscaler_valid and not r.reflex_valid]),
         "using_warm_only": bool(warm_runs),
         "fps": median_or_nan([r.fps for r in pool if not math.isnan(r.fps)]),
         "ms_frame": median_or_nan([r.ms_frame for r in pool if not math.isnan(r.ms_frame)]),
@@ -800,7 +905,11 @@ def format_run_table(runs: Sequence[RunSummary], markdown: bool = False) -> str:
         )
         for r in runs:
             win = f"{r.window_from or '?'}-{r.window_to or '?'}"
-            warm_s = ("warm" if r.warm else "not-warm") if r.upscaler_valid else "upscaler-mismatch"
+            warm_s = (
+                ("warm" if r.warm else "not-warm")
+                if run_valid(r)
+                else ("upscaler-mismatch" if not r.upscaler_valid else "reflex-mismatch")
+            )
             over_s = f"{r.over_100_count}" if r.over_100_exact else f"{r.over_100_count} intv"
             sheet_s = Path(r.sheet_path).name if r.sheet_path and r.sheet_path != "none" else "-"
             lines.append(
@@ -817,7 +926,7 @@ def format_run_table(runs: Sequence[RunSummary], markdown: bool = False) -> str:
         lines.append("-" * len(hdr))
         for r in runs:
             win = f"{r.window_from or '?'}-{r.window_to or '?'}"
-            warm_s = ("warm" if r.warm else "not-warm") if r.upscaler_valid else "mismatch"
+            warm_s = ("warm" if r.warm else "not-warm") if run_valid(r) else "mismatch"
             over_s = f"{r.over_100_count}" if r.over_100_exact else f"{r.over_100_count}i"
             lines.append(
                 "%-12s %-17s %-8s %5d %6s %6s %6s %6s %7s %8s %8s %7s %7s"
@@ -829,6 +938,26 @@ def format_run_table(runs: Sequence[RunSummary], markdown: bool = False) -> str:
                 )
             )
     return "\n".join(lines)
+
+
+def format_conditions_line(runs: Sequence[RunSummary]) -> Optional[str]:
+    """The frame limit and NVIDIA Reflex each run asked for, and Reflex as larp gave it."""
+    def one(r: RunSummary) -> str:
+        state = r.reflex_state or "no Reflex line"
+        tag = "" if r.reflex_valid else " [MISMATCH]"
+        rate = r.frame_rate or "not in the header"
+        asked = r.reflex_asked or "not in the header"
+        return f"frame limit {rate}, Reflex {asked} (larp: {state}){tag}"
+
+    # Logs from before the harness declared them say nothing: no line. Once one run declares them,
+    # every run is listed, so a run that does not is seen rather than counted under the others.
+    if not any(r.frame_rate or r.reflex_asked for r in runs):
+        return None
+    seen = list(runs)
+    kinds = sorted({one(r) for r in seen})
+    if len(kinds) == 1:
+        return f"Run conditions: {kinds[0]} ({len(seen)} run{'s' if len(seen) != 1 else ''})"
+    return "Run conditions: " + "; ".join(f"{r.name}={one(r)}" for r in seen)
 
 
 def format_upscaler_line(runs: Sequence[RunSummary]) -> Optional[str]:
@@ -877,7 +1006,15 @@ def format_ab_report(
     priv_d = pct_delta(float(off_s["private_gb"]), float(on_s["private_gb"]))
     ws_d = pct_delta(float(off_s["ws_gb"]), float(on_s["ws_gb"]))
 
+    problems = ab_condition_problems(off_runs, on_runs)
+    comparable = not problems
+
+    def _delta(delta: float) -> str:
+        return f"{fmt_num(delta, 1)}%" if comparable else "-"
+
     def _verdict(delta: float, higher_is_better: bool = True) -> str:
+        if not comparable:
+            return "not comparable"
         if math.isnan(delta):
             return "n/a"
         if abs(delta) < NOISE_THRESHOLD_PCT:
@@ -886,20 +1023,34 @@ def format_ab_report(
         return "gain" if improved else "regression"
 
     vram_verdict = (
-        "n/a"
+        "not comparable"
+        if problems
+        else "n/a"
         if math.isnan(vram_d)
         else ("within +-5% budget" if abs(vram_d) <= VRAM_BUDGET_PCT else "EXCEEDS +-5% budget")
     )
 
+    # The runs behind both arms' numbers must share one declared frame limit and one declared Reflex
+    # mode (ADR 0054: rows at 30 and at 60 are never compared). A problem is said first, and every
+    # delta and verdict below is withheld, since each number then mixes or compares two conditions.
     lines: List[str] = []
+    bold = "**" if markdown else ""
+    for problem in problems:
+        lines.append(f"{bold}{problem}: no delta or verdict is given{bold}")
+    if problems:
+        lines.append("")
     if markdown:
-        lines.append("### Arm summary (warm runs only when available; upscaler-mismatch runs left out)")
+        lines.append("### Arm summary (warm runs only when available; upscaler- and Reflex-mismatch runs left out)")
         lines.append("")
         lines.append("| Metric | Control (`off`) | Test (`on`) | Delta | Assessment |")
         lines.append("|---|---:|---:|---:|---|")
         lines.append(
             f"| Warm runs / total | {off_s['warm_runs']}/{off_s['total_runs']} | {on_s['warm_runs']}/{on_s['total_runs']} | - | "
-            + ("ok (>= 3 warm/arm)" if off_s["warm_runs"] >= 3 and on_s["warm_runs"] >= 3 else "INCOMPLETE (< 3 warm/arm)")
+            + (
+                "not comparable (conditions differ)"
+                if not comparable
+                else ("ok (>= 3 warm/arm)" if off_s["warm_runs"] >= 3 and on_s["warm_runs"] >= 3 else "INCOMPLETE (< 3 warm/arm)")
+            )
             + " |"
         )
         if off_s["upscaler_mismatch_runs"] or on_s["upscaler_mismatch_runs"]:
@@ -907,17 +1058,22 @@ def format_ab_report(
                 f"| Upscaler-mismatch runs (left out) | {off_s['upscaler_mismatch_runs']} | {on_s['upscaler_mismatch_runs']} | - | "
                 "not the asked upscaler or output size: see the warnings |"
             )
+        if off_s["reflex_mismatch_runs"] or on_s["reflex_mismatch_runs"]:
+            lines.append(
+                f"| Reflex-mismatch runs (left out) | {off_s['reflex_mismatch_runs']} | {on_s['reflex_mismatch_runs']} | - | "
+                "not the asked NVIDIA Reflex mode: see the warnings |"
+            )
         lines.append(
-            f"| fps (median) | {fmt_num(off_s['fps'])} | {fmt_num(on_s['fps'])} | {fmt_num(fps_d, 1)}% | {_verdict(fps_d, True)} |"
+            f"| fps (median) | {fmt_num(off_s['fps'])} | {fmt_num(on_s['fps'])} | {_delta(fps_d)} | {_verdict(fps_d, True)} |"
         )
         lines.append(
-            f"| ft50 (ms) | {fmt_num(off_s['ft50'])} | {fmt_num(on_s['ft50'])} | {fmt_num(ft50_d, 1)}% | {_verdict(ft50_d, False)} |"
+            f"| ft50 (ms) | {fmt_num(off_s['ft50'])} | {fmt_num(on_s['ft50'])} | {_delta(ft50_d)} | {_verdict(ft50_d, False)} |"
         )
         lines.append(
-            f"| ft95 (ms) | {fmt_num(off_s['ft95'])} | {fmt_num(on_s['ft95'])} | {fmt_num(ft95_d, 1)}% | {_verdict(ft95_d, False)} |"
+            f"| ft95 (ms) | {fmt_num(off_s['ft95'])} | {fmt_num(on_s['ft95'])} | {_delta(ft95_d)} | {_verdict(ft95_d, False)} |"
         )
         lines.append(
-            f"| ft99 (ms) | {fmt_num(off_s['ft99'])} | {fmt_num(on_s['ft99'])} | {fmt_num(ft99_d, 1)}% | {_verdict(ft99_d, False)} |"
+            f"| ft99 (ms) | {fmt_num(off_s['ft99'])} | {fmt_num(on_s['ft99'])} | {_delta(ft99_d)} | {_verdict(ft99_d, False)} |"
         )
         lines.append(
             f"| Worst frame (ms) | {fmt_num(off_s['worst_ms'])} | {fmt_num(on_s['worst_ms'])} | - | - |"
@@ -926,13 +1082,13 @@ def format_ab_report(
             f"| Frames/intervals > 100 ms | {off_s['over_100_total']} | {on_s['over_100_total']} | - | see timestamps below |"
         )
         lines.append(
-            f"| Local VRAM median (MiB) | {fmt_num(off_s['local_vram_mb'], 0)} | {fmt_num(on_s['local_vram_mb'], 0)} | {fmt_num(vram_d, 1)}% | {vram_verdict} |"
+            f"| Local VRAM median (MiB) | {fmt_num(off_s['local_vram_mb'], 0)} | {fmt_num(on_s['local_vram_mb'], 0)} | {_delta(vram_d)} | {vram_verdict} |"
         )
         lines.append(
-            f"| Private commit median (GiB) | {fmt_num(off_s['private_gb'], 2)} | {fmt_num(on_s['private_gb'], 2)} | {fmt_num(priv_d, 1)}% | {_verdict(priv_d, False)} |"
+            f"| Private commit median (GiB) | {fmt_num(off_s['private_gb'], 2)} | {fmt_num(on_s['private_gb'], 2)} | {_delta(priv_d)} | {_verdict(priv_d, False)} |"
         )
         lines.append(
-            f"| Working set median (GiB) | {fmt_num(off_s['ws_gb'], 2)} | {fmt_num(on_s['ws_gb'], 2)} | {fmt_num(ws_d, 1)}% | {_verdict(ws_d, False)} |"
+            f"| Working set median (GiB) | {fmt_num(off_s['ws_gb'], 2)} | {fmt_num(on_s['ws_gb'], 2)} | {_delta(ws_d)} | {_verdict(ws_d, False)} |"
         )
         lines.append("")
         lines.append("#### Control (`off`) runs")
@@ -949,16 +1105,21 @@ def format_ab_report(
                 if off_s["upscaler_mismatch_runs"] or on_s["upscaler_mismatch_runs"]
                 else ""
             )
+            + (
+                f"  (reflex-mismatch, left out: off={off_s['reflex_mismatch_runs']} on={on_s['reflex_mismatch_runs']})"
+                if off_s["reflex_mismatch_runs"] or on_s["reflex_mismatch_runs"]
+                else ""
+            )
         )
         lines.append(
-            f"fps        : off={fmt_num(off_s['fps'])}  on={fmt_num(on_s['fps'])}  delta={fmt_num(fps_d)}% ({_verdict(fps_d, True)})"
+            f"fps        : off={fmt_num(off_s['fps'])}  on={fmt_num(on_s['fps'])}  delta={_delta(fps_d)} ({_verdict(fps_d, True)})"
         )
         lines.append(
             f"ft50/95/99 : off={fmt_num(off_s['ft50'])}/{fmt_num(off_s['ft95'])}/{fmt_num(off_s['ft99'])} ms  "
             f"on={fmt_num(on_s['ft50'])}/{fmt_num(on_s['ft95'])}/{fmt_num(on_s['ft99'])} ms"
         )
         lines.append(
-            f"Local VRAM : off={fmt_num(off_s['local_vram_mb'], 0)} MiB  on={fmt_num(on_s['local_vram_mb'], 0)} MiB  delta={fmt_num(vram_d)}% ({vram_verdict})"
+            f"Local VRAM : off={fmt_num(off_s['local_vram_mb'], 0)} MiB  on={fmt_num(on_s['local_vram_mb'], 0)} MiB  delta={_delta(vram_d)} ({vram_verdict})"
         )
         lines.append(
             f"Private/WS : off={fmt_num(off_s['private_gb'], 2)}/{fmt_num(off_s['ws_gb'], 2)} GiB  "
@@ -981,6 +1142,9 @@ def format_ab_report(
     lines.append("#### Frames / intervals > 100 ms (UTC)")
     lines.extend(format_spikes(all_runs))
     lines.append("")
+    conditions_line = format_conditions_line(all_runs)
+    if conditions_line:
+        lines.append(conditions_line)
     upscaler_line = format_upscaler_line(all_runs)
     if upscaler_line:
         lines.append(upscaler_line)
@@ -1079,8 +1243,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
         off_runs = [_run_spec(s) for s in off_specs]
         on_runs = [_run_spec(s) for s in on_specs]
+        problems = ab_condition_problems(off_runs, on_runs)
         if opts["as_json"]:
             payload = {
+                "comparable": not problems,
+                "condition_problems": problems,
                 "off": summarize_arm(off_runs),
                 "on": summarize_arm(on_runs),
                 "off_runs": [r.__dict__ for r in off_runs],
@@ -1089,7 +1256,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(payload, indent=2, default=lambda o: o.__dict__))
         else:
             print(format_ab_report(off_runs, on_runs, markdown=bool(opts["markdown"])))
-        return 0
+        return AB_NOT_COMPARABLE_RC if problems else 0
 
     log_specs: List[str] = opts["logs"] or opts["off"]  # type: ignore[assignment]
     if not log_specs:
@@ -1122,6 +1289,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for line in format_spikes(runs):
         print(line)
     print("")
+    conditions_line = format_conditions_line(runs)
+    if conditions_line:
+        print(conditions_line)
     upscaler_line = format_upscaler_line(runs)
     if upscaler_line:
         print(upscaler_line)
