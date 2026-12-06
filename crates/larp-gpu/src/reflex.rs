@@ -363,6 +363,7 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::antilag2::before_input(); // porto: V23 Anti-Lag 2 (LARP_V23_ANTILAG2)
     let Some(api) = api() else { return };
     let frame = number();
     {
@@ -444,6 +445,7 @@ pub(crate) fn submit_begin() {
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
+    crate::antilag2::end_of_frame(); // porto: V23 Anti-Lag 2 (LARP_V23_ANTILAG2)
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);

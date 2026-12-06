@@ -1,0 +1,15 @@
+# `LARP_V23_ANTILAG2`
+
+- **Default:** unset (off; only `1` turns it on)
+- **Task:** V23 (moesuito-dev/porto#631)
+- **Owner:** @LightzzN0C0DE
+- **PR:** #12
+- **Expires:** M26 + 14 days
+
+`1`: AMD Anti-Lag 2 through the AMD driver (`crates/larp-gpu/src/antilag2.rs`): the driver's delay just before the title's game tick, where Reflex sleeps, and the end-of-frame mark at the title's present. Without an AMD driver it logs one warning and does nothing. Unset or `0`: nothing is called.
+
+- **Frame generation:** while frames are generated (larp's own generation, or Streamline's DLSS-G), the driver is told off once and neither the delay nor the end-of-frame mark is given; when generation stops, it is told on again. This is upstream's choice for its own Anti-Lag 2. Generated frames are not marked to the driver.
+- **Upstream's Anti-Lag 2:** with `LARP_ANTILAG2` on too (`1` or `on`), V23 stays off and logs why, so one device never gets two Anti-Lag 2 contexts. On this base only the variable is read; once the base is v1.1.11-amd, the check should read upstream's own option, which also covers its settings file and the F10 menu.
+- **Late driver:** on an AMD card the interface is looked for again at later calls (up to 600) when `amdxc64.dll` is not loaded yet, instead of keeping "no Anti-Lag 2" from the first call.
+
+A latency change, not a frame-rate one: its A/B reads the latency and the frame times both.

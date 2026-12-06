@@ -17,6 +17,7 @@
 
 mod submitzones;
 pub mod framewaits;
+pub mod antilag2; // porto: V23 Anti-Lag 2 (moesuito-dev/porto#631)
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
