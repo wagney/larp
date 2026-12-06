@@ -1,0 +1,404 @@
+"""Offline unit tests for tools/measure/summarize_run.py (Porto task M26, GPL-3.0-or-later)."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import summarize_run as sr
+
+
+def _host_line(ts: str, fps: float, draws: int = 4200, being_made: int = 0) -> str:
+    ms = 1000.0 / fps
+    return (
+        f"2026-12-06T{ts}.123456Z  INFO larp_gpu::host: {fps:.1f} fps, {ms:.1f} ms/frame "
+        f"(18.0 ms preparing: copies 1.2 ms 10.0 MB; 20.0 ms on the GPU; 0.3 ms copying back 0.4 MB), "
+        f"{draws} draws/frame; dropped per frame: 0 without a host pipeline ({being_made} being made), 0 indirect executions"
+    )
+
+
+def _presents_line(ts: str, frames: int, med: float, p95: float, p99: float, longest: float) -> str:
+    return (
+        f"2026-12-06T{ts}.500000Z  INFO larp_gpu::host: times between presents over {frames} frames: "
+        f"shortest 31.0 ms, median {med:.1f}, 95th percentile {p95:.1f}, 99th {p99:.1f}, longest {longest:.1f}; "
+        f"change from one to the next: median 2.0 ms, 95th percentile 7.5, largest 30.0"
+    )
+
+
+class TestSummarizeRun(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="m26-summarize-test-")
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _write_run(
+        self,
+        name: str,
+        fps: float,
+        being_made: int = 0,
+        blobs_before: int | None = None,
+        blobs_in_win: int | None = None,
+        longest_ms: float = 72.0,
+        vram_mb: float = 6100.0,
+        priv_gb: float = 12.4,
+        ws_gb: float = 10.8,
+        extra_lines: list[str] | None = None,
+        write_mem_csv: bool = True,
+        mem_ts: tuple[str, str] = ("10:01:02", "10:01:08"),
+        write_pm_csv: bool = False,
+    ) -> Path:
+        log = self.tmp / f"{name}.txt"
+        lines = [
+            "=== RUN HEADER ===",
+            "Console   : series-x",
+            f"Note      : test {name}",
+            "--- Active LARP_* env ---",
+            "LARP_FRAME_GENERATION=off",
+            "==================",
+            # Load line outside measurement window with pipelines being made: must NOT poison window warm check
+            _host_line("10:00:05", 10.0, draws=20, being_made=5),
+        ]
+        if blobs_before is not None:
+            lines.append(
+                f'2026-12-06T10:00:30.000000Z DEBUG larp_gpu::pipeline::blobs: pipeline blobs since the start: '
+                f'at="the diagnostics report" loaded_with_blob=100 made_without={blobs_before}'
+            )
+        lines.extend(
+            [
+                _host_line("10:01:00", fps - 0.5, draws=4200, being_made=0),
+                _host_line("10:01:05", fps, draws=4250, being_made=being_made),
+                _host_line("10:01:10", fps + 0.5, draws=4300, being_made=0),
+                _presents_line("10:01:05", 120, 1000.0 / fps, (1000.0 / fps) * 1.2, (1000.0 / fps) * 1.4, longest_ms),
+                _presents_line("10:01:10", 120, 1000.0 / fps, (1000.0 / fps) * 1.2, (1000.0 / fps) * 1.4, 65.0),
+            ]
+        )
+        if blobs_in_win is not None:
+            lines.append(
+                f'2026-12-06T10:01:07.000000Z DEBUG larp_gpu::pipeline::blobs: pipeline blobs since the start: '
+                f'at="the diagnostics report" loaded_with_blob=100 made_without={blobs_in_win}'
+            )
+        if extra_lines:
+            lines.extend(extra_lines)
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        if write_mem_csv:
+            mem = log.with_suffix(".mem.csv")
+            mem.write_text(
+                "utc,t_s,pid,private_gb,ws_gb,local_vram_mb,nonlocal_vram_mb,sys_commit_gb,sys_avail_mb\n"
+                f"2026-12-06T{mem_ts[0]}.000Z,62.0,1234,{priv_gb:.3f},{ws_gb:.3f},{vram_mb:.1f},120.0,18.0,14000\n"
+                f"2026-12-06T{mem_ts[1]}.000Z,68.0,1234,{priv_gb + 0.2:.3f},{ws_gb + 0.1:.3f},{vram_mb + 40.0:.1f},125.0,18.2,13900\n",
+                encoding="utf-8",
+            )
+
+        if write_pm_csv:
+            pm = log.with_suffix(".presentmon.csv")
+            pm.write_text(
+                "CPUStartTime,MsBetweenPresents,MsUntilDisplayed\n"
+                "10:01:01.100,40.0,10.0\n"
+                "10:01:03.200,42.0,10.0\n"
+                "10:01:05.300,115.5,12.0\n"
+                "10:01:07.400,41.0,10.0\n"
+                "10:01:09.500,132.2,15.0\n",
+                encoding="utf-8",
+            )
+        return log
+
+    def test_parses_larp_host_presents_memory_and_warm_with_e21_notice(self) -> None:
+        log = self._write_run("log01", fps=25.0, longest_ms=118.4, vram_mb=6200.0, priv_gb=12.0, ws_gb=10.5)
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertTrue(r.warm)
+        self.assertEqual(r.pipelines_made, 0)
+        self.assertIsNone(r.e21_probe_count)
+        self.assertIn("E21", r.warm_blind_spot)
+        self.assertAlmostEqual(r.fps, 25.0, places=1)
+        self.assertEqual(r.ft_source, "larp-presents")
+        self.assertAlmostEqual(r.ft50, 40.0, places=1)
+        self.assertAlmostEqual(r.worst_ms, 118.4, places=1)
+        self.assertEqual(r.over_100_count, 1)
+        self.assertEqual(r.over_100_events[0].utc, "10:01:05.500000")
+        self.assertAlmostEqual(r.local_vram_mb_med, 6220.0, places=1)
+        self.assertAlmostEqual(r.private_gb_med, 12.1, places=2)
+        self.assertAlmostEqual(r.ws_gb_med, 10.55, places=2)
+
+    def test_not_warm_when_being_made_or_diag_made_without_increases(self) -> None:
+        log1 = self._write_run("cold1", fps=24.0, being_made=2)
+        r1 = sr.analyze_log(str(log1), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r1.warm)
+        self.assertEqual(r1.pipelines_made, 2)
+        self.assertEqual(r1.warm_counters, "larp_gpu::host 'being made'")
+
+        # Diagnostics build: cumulative made_without jumps from 12 before window to 15 inside window -> delta 3
+        log2 = self._write_run("cold2", fps=24.0, being_made=0, blobs_before=12, blobs_in_win=15)
+        r2 = sr.analyze_log(str(log2), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r2.warm)
+        self.assertTrue(r2.blobs_diag_seen)
+        self.assertEqual(r2.blobs_made_delta, 3)
+        self.assertEqual(r2.pipelines_made, 3)
+        self.assertIn("made_without", r2.warm_counters)
+
+        # Diagnostics build: cumulative made_without flat (12 -> 12) -> delta 0 -> warm
+        log3 = self._write_run("warm_diag", fps=24.0, being_made=0, blobs_before=12, blobs_in_win=12)
+        r3 = sr.analyze_log(str(log3), t_from="10:01:00", t_to="10:01:15")
+        self.assertTrue(r3.warm)
+        self.assertTrue(r3.blobs_diag_seen)
+        self.assertEqual(r3.blobs_made_delta, 0)
+        self.assertEqual(r3.pipelines_made, 0)
+
+    def test_being_made_tracks_peak_gauge_not_sum(self) -> None:
+        log = self.tmp / "gauge.txt"
+        log.write_text(
+            "\n".join(
+                [
+                    "=== RUN HEADER ===",
+                    "Console   : series-x",
+                    "==================",
+                    _host_line("10:01:00", 24.0, draws=4200, being_made=500),
+                    _host_line("10:01:05", 24.0, draws=4200, being_made=300),
+                    _host_line("10:01:10", 24.0, draws=4200, being_made=100),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r.warm)
+        self.assertEqual(r.being_made_peak, 500)
+        self.assertEqual(r.being_made_lines, 3)
+        self.assertEqual(r.pipelines_made, 500)
+
+    def test_warns_explicitly_when_no_lines_meet_min_draws(self) -> None:
+        log = self.tmp / "menu_only.txt"
+        log.write_text(
+            "\n".join(
+                [
+                    "=== RUN HEADER ===",
+                    "Console   : series-x",
+                    "==================",
+                    _host_line("10:01:00", 30.0, draws=13, being_made=0),
+                    _host_line("10:01:05", 30.0, draws=13, being_made=0),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        r = sr.analyze_log(str(log), min_draws=300)
+        self.assertEqual(r.n_5s, 0)
+        self.assertFalse(r.warm)
+        self.assertTrue(any("min_draws=300" in w and "max draws=13" in w for w in r.warnings), r.warnings)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--markdown", str(log)])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Warnings:", out)
+        self.assertIn("min_draws=300", out)
+
+    def test_e21_probe_pr15_silent_zero_make_and_outside_translation(self) -> None:
+        # Active probe banner + boot summary + silent window -> warm with e21_probe_count=0
+        log_ok = self._write_run(
+            "e21_zero",
+            fps=25.0,
+            extra_lines=[
+                "2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play",
+                "2026-12-06T10:00:40.000000Z  INFO porto_e21probe: e21: the boot, until the title got its input: makes: drawing threads 0 in 0.0 ms (longest 0.0), workers 50 in 120.0 ms (longest 5.0), other 0 in 0.0 ms (longest 0.0); drawing threads' waits 0 in 0.0 ms (longest 0.0); translations 10 in 8.0 ms (longest 1.0) (cache 10 found, 0 missed, 0 written), 0 in 0.0 ms (longest 0.0) of them outside a make; driver: with a blob 50 in 90.0 ms (longest 3.0), compiled 0 in 0.0 ms (longest 0.0); blob reads 50 in 2.0 ms (longest 0.1); new blobs 0 in 0.0 ms (longest 0.0)",
+            ],
+        )
+        r_ok = sr.analyze_log(str(log_ok), t_from="10:01:00", t_to="10:01:15")
+        self.assertTrue(r_ok.warm)
+        self.assertTrue(r_ok.e21_active)
+        self.assertEqual(r_ok.e21_probe_count, 0)
+        self.assertIn("E21 probe (LARP_E21_PROBE=1)", r_ok.warm_counters)
+        self.assertIn("active in log", r_ok.warm_blind_spot)
+
+        # Per-make line + matching 5 s line: must NOT double-count, must mark not-warm
+        log_make = self._write_run(
+            "e21_make",
+            fps=25.0,
+            extra_lines=[
+                "2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play",
+                '2026-12-06T10:01:04.000000Z  INFO porto_e21probe: kind="graphics" who="drawing" translations=2 cache_found=0 cache_missed=2 e21: a pipeline made in play',
+                "2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 1 in 42.0 ms (longest 42.0), workers 0 in 0.0 ms (longest 0.0), other 0 in 0.0 ms (longest 0.0); drawing threads' waits 1 in 42.0 ms (longest 42.0); translations 2 in 15.0 ms (longest 8.0) (cache 0 found, 2 missed, 2 written), 0 in 0.0 ms (longest 0.0) of them outside a make; driver: with a blob 0 in 0.0 ms (longest 0.0), compiled 1 in 27.0 ms (longest 27.0); blob reads 1 in 0.1 ms (longest 0.1); new blobs 1 in 1.0 ms (longest 1.0)",
+            ],
+        )
+        r_make = sr.analyze_log(str(log_make), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r_make.warm)
+        self.assertEqual(r_make.e21_makes, 1)
+        self.assertEqual(r_make.e21_translations, 2)
+        self.assertEqual(r_make.pipelines_made, 1)
+
+        # Loose translation outside a make inside the window -> not-warm
+        log_out = self._write_run(
+            "e21_outside",
+            fps=25.0,
+            extra_lines=[
+                "2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play",
+                "2026-12-06T10:01:06.000000Z  INFO porto_e21probe: ms=3.5 cache_found=0 cache_missed=1 cache_written=1 e21: a translation outside a pipeline make",
+            ],
+        )
+        r_out = sr.analyze_log(str(log_out), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r_out.warm)
+        self.assertEqual(r_out.e21_makes, 0)
+        self.assertEqual(r_out.e21_translations, 1)
+        self.assertEqual(r_out.e21_probe_count, 1)
+
+    def test_mem_csv_out_of_window_fallback_emits_explicit_warning(self) -> None:
+        log = self._write_run(
+            "mem_boot_only",
+            fps=25.0,
+            mem_ts=("09:58:02", "09:58:08"),
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertIn("out-of-window fallback", r.mem_source)
+        self.assertTrue(any("fell back to full file (including boot)" in w for w in r.warnings), r.warnings)
+        self.assertFalse(math.isnan(r.local_vram_mb_med))
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--markdown", f"{log}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Warnings:", out)
+        self.assertIn("fell back to full file (including boot)", out)
+
+    def test_presentmon_exact_over_100ms_and_fallback_log_memory(self) -> None:
+        log = self._write_run(
+            "pm_run",
+            fps=24.0,
+            write_mem_csv=False,
+            write_pm_csv=True,
+            extra_lines=[
+                # Real log level is DEBUG (copystat.rs:738 #[cfg(feature = "diagnostics")] and host.rs:14371)
+                "2026-12-06T10:01:04.000000Z DEBUG larp_gpu::copystat: memory: 12288 MB private (10240 MB of it in memory; working set)",
+                "2026-12-06T10:01:06.000000Z DEBUG larp_gpu::host: video memory as the system counts it, adapter 0: the card's own: budget 15000 MB, in use 6400 MB, reserved 0 MB",
+            ],
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertEqual(r.ft_source, "presentmon")
+        self.assertTrue(r.over_100_exact)
+        self.assertEqual(r.over_100_count, 2)
+        self.assertEqual([ev.utc for ev in r.over_100_events], ["10:01:05.300", "10:01:09.500"])
+        self.assertEqual(r.mem_source, "larp-log")
+        self.assertAlmostEqual(r.private_gb_med, 12.0, places=2)
+        self.assertAlmostEqual(r.ws_gb_med, 10.0, places=2)
+        self.assertAlmostEqual(r.local_vram_mb_med, 6400.0, places=1)
+
+    def test_shader_misses_real_colon_format_and_unknown_when_absent(self) -> None:
+        # Plain release log (no DEBUG shaders: line): shader_misses must be None (JSON null), never 0
+        log_rel = self._write_run("rel_no_misses", fps=25.0)
+        r_rel = sr.analyze_log(str(log_rel), t_from="10:01:00", t_to="10:01:15")
+        self.assertIsNone(r_rel.shader_misses)
+
+        jbuf = io.StringIO()
+        with redirect_stdout(jbuf):
+            rc = sr.main(["--json", f"{log_rel}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(jbuf.getvalue())
+        self.assertIsNone(parsed[0]["shader_misses"])
+
+        # Real larp diagnostics line (crates/larp-gpu/src/queue.rs:1069): colon after "shaders"
+        log_diag = self._write_run(
+            "diag_misses",
+            fps=25.0,
+            extra_lines=[
+                "2026-12-06T10:01:08.000000Z DEBUG larp_gpu::queue: shaders: from the cache and translated so far hits=420 misses=7"
+            ],
+        )
+        r_diag = sr.analyze_log(str(log_diag), t_from="10:01:00", t_to="10:01:15")
+        self.assertEqual(r_diag.shader_misses, 7)
+
+    def test_warns_explicitly_when_mem_csv_and_fallback_both_missing(self) -> None:
+        log = self._write_run("no_mem_at_all", fps=25.0, write_mem_csv=False)
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertEqual(r.mem_source, "none")
+        self.assertTrue(any("no memory/VRAM samples in window" in w for w in r.warnings), r.warnings)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--markdown", f"{log}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Warnings:", out)
+        self.assertIn("no memory/VRAM samples in window", out)
+
+    def test_midnight_wrap_and_window_spec(self) -> None:
+        path, f, t = sr.split_log_spec(r"X:\logs\log01.txt@23:58:00-00:03:00")
+        self.assertEqual(path, r"X:\logs\log01.txt")
+        self.assertEqual((f, t), ("23:58:00", "00:03:00"))
+        self.assertTrue(sr.in_window("23:59:30", f, t))
+        self.assertTrue(sr.in_window("00:01:15", f, t))
+        self.assertFalse(sr.in_window("12:00:00", f, t))
+
+    def test_ab_report_excludes_not_warm_and_applies_5pct_rules(self) -> None:
+        off1 = self._write_run("off1", fps=20.0, vram_mb=6000.0)
+        off2 = self._write_run("off2", fps=20.0, vram_mb=6000.0)
+        off3 = self._write_run("off3", fps=20.0, vram_mb=6000.0)
+        # Include an extra not-warm run on the test arm with bad fps: arm median must exclude it!
+        on_cold = self._write_run("on_cold", fps=12.0, being_made=5, vram_mb=7000.0)
+        on1 = self._write_run("on1", fps=22.0, vram_mb=6100.0)  # +10% fps (gain), +1.7% VRAM (within +-5%)
+        on2 = self._write_run("on2", fps=22.0, vram_mb=6100.0)
+        on3 = self._write_run("on3", fps=22.0, vram_mb=6100.0)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(
+                [
+                    "--ab",
+                    "--markdown",
+                    "--sheet",
+                    "off1=X:\\shots\\off1-sheet.jpg",
+                    "--off",
+                    f"{off1}@10:01:00-10:01:15",
+                    f"{off2}@10:01:00-10:01:15",
+                    f"{off3}@10:01:00-10:01:15",
+                    "--on",
+                    f"{on_cold}@10:01:00-10:01:15",
+                    f"{on1}@10:01:00-10:01:15",
+                    f"{on2}@10:01:00-10:01:15",
+                    f"{on3}@10:01:00-10:01:15",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("3/3", out)
+        self.assertIn("3/4", out)
+        self.assertIn("10.0%", out)
+        self.assertIn("gain", out)
+        self.assertIn("within +-5% budget", out)
+        self.assertIn("off1-sheet.jpg", out)
+        self.assertIn("E21", out)
+
+    def test_ab_json_output_and_noise_verdict(self) -> None:
+        off1 = self._write_run("n_off1", fps=20.0, vram_mb=6000.0)
+        on1 = self._write_run("n_on1", fps=20.4, vram_mb=6500.0)  # +2% fps (noise), +8.3% VRAM (exceeds +-5%)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--ab", "--markdown", "--off", f"{off1}@10:01:00-10:01:15", "--on", f"{on1}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        md = buf.getvalue()
+        self.assertIn("noise (< 5%)", md)
+        self.assertIn("EXCEEDS +-5% budget", md)
+        self.assertIn("INCOMPLETE (< 3 warm/arm)", md)
+
+        jbuf = io.StringIO()
+        with redirect_stdout(jbuf):
+            rc2 = sr.main(["--ab", "--json", "--off", f"{off1}@10:01:00-10:01:15", "--on", f"{on1}@10:01:00-10:01:15"])
+        self.assertEqual(rc2, 0)
+        data = json.loads(jbuf.getvalue())
+        self.assertAlmostEqual(data["off"]["fps"], 20.0, places=1)
+        self.assertAlmostEqual(data["on"]["fps"], 20.4, places=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

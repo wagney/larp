@@ -1,0 +1,367 @@
+# Shared machine queue decisions (Porto tasks M15 and M26, ADR 0039; ported from
+# moesuito-dev/victory-native tools/measure/queue-cases.txt at commit
+# de82dc152f928e74360a0283e1c709933b9efcba, GPL-3.0-or-later, Porto and victory-native
+# contributors).
+#
+# Read by tools/measure/test-queue.ps1 to verify tools/measure/MachineQueue.ps1 keeps exact
+# wire-format and scheduling compatibility with victory-native's shared LockDir.
+# Note: 'victory <yes|no>' represents any unqueued game process running (larp.exe or victory.exe).
+#
+#   parse <lock file name> [| <content>] -> <kind> <task> <pid>      (pid 0: none in the name or content)
+#   state <name> [| <content>] written <t> proc <none|unknown|t> now <t> -> <live|dead|expired>
+#   case <title>
+#     last <run|build|warm|batch|->
+#     victory <yes|no>
+#     member <batch hold>
+#     lock <name> <seconds> [| <content>]
+#     next <name|->
+#   end
+
+parse MEASURE-WANTED-run-1234.lock -> run-wait run 1234
+parse MEASURING.lock | pid=42 start=133000000000000000 kind=run -> run-hold run 42
+parse MEASURING.lock | auto-run run-20.bat 2026-11-30T10:00:00 -> run-hold run 0
+parse BUILD-WANTED-gates-4321.lock -> build-wait gates 4321
+parse BUILD-WANTED-v7a-2-1234.lock -> build-wait v7a-2 1234
+parse BUILD-WANTED-m15-7.lock -> build-wait m15 7
+parse BUILDING-v7a-2-1234.lock -> build-hold v7a-2 1234
+parse BUILDING-gates-43376.lock -> build-hold gates 43376
+parse BUILDING-e1.lock -> build-hold e1 0
+parse BUILDING-warm.lock -> warm-hold warm 0
+parse BUILDING-warm-77.lock -> warm-hold warm 77
+parse MEASURE-WANTED-batch-99.lock -> legacy-batch batch 99
+parse MEASURE-WANTED-batch.lock -> legacy-batch batch 0
+parse queue-turns.log -> none - 0
+parse notes.lock -> none - 0
+parse BATCH-WANTED-m13-compute-500.lock -> batch-wait m13-compute 500
+parse BATCH-m5-600.lock -> batch-hold m5 600
+parse BATCH-WANTED-x.lock -> batch-wait x 0
+state BUILD-WANTED-m15-100.lock | pid=100 start=500000000 written 600000000 proc 500000000 now 700000000 -> live
+state BUILD-WANTED-m15-100.lock | pid=100 start=500000000 written 600000000 proc 519999999 now 700000000 -> live
+state BUILD-WANTED-m15-100.lock | pid=100 start=500000000 written 600000000 proc 520000001 now 700000000 -> dead
+state BUILD-WANTED-m15-100.lock | pid=100 start=500000000 written 600000000 proc 900000000 now 700000000 -> dead
+state BUILD-WANTED-m15-100.lock | pid=100 start=500000000 written 600000000 proc none now 700000000 -> dead
+state BUILD-WANTED-m15-100.lock | pid=100 start=500000000 written 600000000 proc unknown now 700000000 -> live
+state BUILD-WANTED-m15-100.lock written 600000000 proc 500000000 now 700000000 -> live
+state BUILD-WANTED-m15-100.lock written 600000000 proc 620000000 now 700000000 -> live
+state BUILD-WANTED-m15-100.lock written 600000000 proc 620000001 now 700000000 -> dead
+state BUILDING-gates-43376.lock | cargo xtask gates, pid 43376, 2026-11-30 written 600000000 proc 500000000 now 99000000000 -> live
+state MEASURING.lock | pid=42 start=500000000 kind=run written 600000000 proc none now 700000000 -> dead
+state MEASURING.lock | pid=42 start=500000000 kind=run written 600000000 proc 500000000 now 99000000000 -> live
+state MEASURING.lock | auto-run run-20.bat 2026-11-30T10:00:00 written 600000000 proc none now 700000000 -> live
+state MEASURING.lock | auto-run run-20.bat 2026-11-30T10:00:00 written 600000000 proc none now 72599999999 -> live
+state MEASURING.lock | auto-run run-20.bat 2026-11-30T10:00:00 written 600000000 proc none now 72600000000 -> expired
+state BUILDING-e1.lock written 0 proc none now 71999999999 -> live
+state BUILDING-e1.lock written 0 proc none now 72000000000 -> expired
+
+case an empty queue
+  last -
+  victory no
+  next -
+end
+
+case a run measures: nobody else goes
+  last run
+  victory no
+  lock MEASURING.lock 1
+  lock MEASURE-WANTED-run-100.lock 2
+  lock BUILD-WANTED-gates-200.lock 3
+  next -
+end
+
+case a build holds: nobody else goes
+  last build
+  victory no
+  lock BUILDING-m15-300.lock 1
+  lock MEASURE-WANTED-run-100.lock 2
+  next -
+end
+
+case a warm job holds: nobody else goes
+  last warm
+  victory no
+  lock BUILDING-warm-55.lock 1
+  lock MEASURE-WANTED-run-100.lock 2
+  next -
+end
+
+case a lock with no pid still holds (for 2 h: the caller decides that)
+  last run
+  victory no
+  lock BUILDING-e1.lock 1
+  lock BUILD-WANTED-gates-200.lock 2
+  next -
+end
+
+case runs alone go in the order they asked
+  last run
+  victory no
+  lock MEASURE-WANTED-run-100.lock 10
+  lock MEASURE-WANTED-run-200.lock 5
+  next MEASURE-WANTED-run-200.lock
+end
+
+case after a run, the oldest build goes before older runs
+  last run
+  victory no
+  lock MEASURE-WANTED-run-100.lock 1
+  lock MEASURE-WANTED-run-101.lock 2
+  lock BUILD-WANTED-gates-200.lock 3
+  lock BUILD-WANTED-m15-201.lock 4
+  next BUILD-WANTED-gates-200.lock
+end
+
+case after a build, the oldest run goes before older builds
+  last build
+  victory no
+  lock BUILD-WANTED-m15-201.lock 1
+  lock BUILD-WANTED-gates-200.lock 2
+  lock MEASURE-WANTED-run-101.lock 3
+  lock MEASURE-WANTED-run-100.lock 4
+  next MEASURE-WANTED-run-101.lock
+end
+
+case after a warm job, a run goes first
+  last warm
+  victory no
+  lock BUILD-WANTED-gates-200.lock 1
+  lock MEASURE-WANTED-run-100.lock 2
+  next MEASURE-WANTED-run-100.lock
+end
+
+case after a run with no build waiting, the next run
+  last run
+  victory no
+  lock MEASURE-WANTED-run-100.lock 2
+  lock MEASURE-WANTED-run-101.lock 1
+  next MEASURE-WANTED-run-101.lock
+end
+
+case after a build with no run waiting, the next build
+  last build
+  victory no
+  lock BUILD-WANTED-v7a-2-1234.lock 2
+  lock BUILD-WANTED-gates-200.lock 1
+  next BUILD-WANTED-gates-200.lock
+end
+
+case no turn logged yet: the oldest request
+  last -
+  victory no
+  lock BUILD-WANTED-gates-200.lock 1
+  lock MEASURE-WANTED-run-100.lock 2
+  next BUILD-WANTED-gates-200.lock
+end
+
+case equal timestamps: the file name decides, byte by byte
+  last -
+  victory no
+  lock MEASURE-WANTED-run-300.lock 7
+  lock MEASURE-WANTED-run-200.lock 7
+  lock MEASURE-WANTED-run-1000.lock 7
+  next MEASURE-WANTED-run-1000.lock
+end
+
+case equal timestamps across kinds
+  last -
+  victory no
+  lock MEASURE-WANTED-run-100.lock 7
+  lock BUILD-WANTED-gates-200.lock 7
+  next BUILD-WANTED-gates-200.lock
+end
+
+case an old batch lock keeps builds out, not runs
+  last run
+  victory no
+  lock MEASURE-WANTED-batch-55.lock 1
+  lock BUILD-WANTED-gates-200.lock 2
+  lock MEASURE-WANTED-run-100.lock 3
+  next MEASURE-WANTED-run-100.lock
+end
+
+case an old batch lock alone: a build waits
+  last run
+  victory no
+  lock MEASURE-WANTED-batch-55.lock 1
+  lock BUILD-WANTED-gates-200.lock 2
+  next -
+end
+
+case a game started by hand keeps builds out
+  last run
+  victory yes
+  lock BUILD-WANTED-gates-200.lock 1
+  next -
+end
+
+case a game started by hand: a run still gets its turn (then fails without touching that game)
+  last run
+  victory yes
+  lock BUILD-WANTED-gates-200.lock 1
+  lock MEASURE-WANTED-run-100.lock 2
+  next MEASURE-WANTED-run-100.lock
+end
+
+case a batch holds: nobody else goes (a build, a run outside it)
+  last run
+  victory no
+  lock BATCH-m13-cpu-50.lock 1
+  lock BUILD-WANTED-gates-200.lock 2
+  lock MEASURE-WANTED-run-100.lock 3
+  next -
+end
+
+case a member run goes while its batch holds, before an older build and an older outsider run
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50 taken=1
+  lock BUILD-WANTED-gates-200.lock 2
+  lock MEASURE-WANTED-run-100.lock 3
+  lock MEASURE-WANTED-run-300.lock 4 | pid=300 batch=BATCH-m13-cpu-50.lock
+  next MEASURE-WANTED-run-300.lock
+end
+
+case members go in the order they asked
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50 taken=1
+  lock MEASURE-WANTED-run-301.lock 6 | batch=BATCH-m13-cpu-50.lock
+  lock MEASURE-WANTED-run-300.lock 5 | batch=BATCH-m13-cpu-50.lock
+  next MEASURE-WANTED-run-300.lock
+end
+
+case a member waits while another member measures
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50 taken=1
+  lock MEASURING.lock 2
+  lock MEASURE-WANTED-run-301.lock 3 | batch=BATCH-m13-cpu-50.lock
+  next -
+end
+
+case a member of a batch that no longer holds is an ordinary run
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BUILD-WANTED-gates-200.lock 1
+  lock MEASURE-WANTED-run-300.lock 2 | batch=BATCH-m13-cpu-50.lock
+  next BUILD-WANTED-gates-200.lock
+end
+
+case the review's batch deadlock: a build that asked before the batch goes first
+  last run
+  victory no
+  lock BUILD-WANTED-gates-200.lock 1
+  lock BATCH-WANTED-m13-cpu-50.lock 2
+  next BUILD-WANTED-gates-200.lock
+end
+
+case after that build, the batch goes before a newer build
+  last build
+  victory no
+  lock BATCH-WANTED-m13-cpu-50.lock 2
+  lock BUILD-WANTED-v7a-2-201.lock 3
+  next BATCH-WANTED-m13-cpu-50.lock
+end
+
+case after a batch, a build goes first (a batch counts as a run)
+  last batch
+  victory no
+  lock MEASURE-WANTED-run-100.lock 1
+  lock BUILD-WANTED-gates-200.lock 2
+  next BUILD-WANTED-gates-200.lock
+end
+
+case batch requests and runs go in the order they asked
+  last -
+  victory no
+  lock BATCH-WANTED-m5-60.lock 2
+  lock MEASURE-WANTED-run-100.lock 1
+  next MEASURE-WANTED-run-100.lock
+end
+
+case a member waits while a build holds (an older checkout's, by hand)
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50 taken=1
+  lock BUILDING-gates-77.lock 2
+  lock MEASURE-WANTED-run-300.lock 3 | batch=BATCH-m13-cpu-50.lock
+  next -
+end
+
+case a member waits while a warm job holds
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50 taken=1
+  lock BUILDING-warm-78.lock 2
+  lock MEASURE-WANTED-run-300.lock 3 | batch=BATCH-m13-cpu-50.lock
+  next -
+end
+
+case a member waits while another batch holds
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50 taken=1
+  lock BATCH-m5-60.lock 2
+  lock MEASURE-WANTED-run-300.lock 3 | batch=BATCH-m13-cpu-50.lock
+  next -
+end
+
+case a member waits while its batch is closing at its ceiling
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50 taken=1 closing=1
+  lock MEASURE-WANTED-run-300.lock 3 | batch=BATCH-m13-cpu-50.lock
+  next -
+end
+
+case a member waits while its batch has queued again
+  last batch
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-WANTED-m13-cpu-50.lock 4
+  lock BUILD-WANTED-gates-200.lock 2
+  lock MEASURE-WANTED-run-300.lock 1 | batch=BATCH-m13-cpu-50.lock
+  next -
+end
+
+case a pending batch's member is not a run of its own: after the build, the batch goes
+  last build
+  victory no
+  lock BATCH-WANTED-m13-cpu-50.lock 4
+  lock MEASURE-WANTED-run-300.lock 1 | batch=BATCH-m13-cpu-50.lock
+  next BATCH-WANTED-m13-cpu-50.lock
+end
+
+case a batch's companion (same pid) does not keep builds out of this queue
+  last run
+  victory no
+  lock BUILD-WANTED-gates-200.lock 1
+  lock BATCH-WANTED-m13-cpu-50.lock 2
+  lock MEASURE-WANTED-batch-50.lock 2
+  next BUILD-WANTED-gates-200.lock
+end
+
+case an older batch lock with no batch of its pid here keeps builds out
+  last run
+  victory no
+  lock BUILD-WANTED-gates-200.lock 1
+  lock BATCH-WANTED-m13-cpu-50.lock 2
+  lock MEASURE-WANTED-batch-51.lock 2
+  next BATCH-WANTED-m13-cpu-50.lock
+end
+
+case a member waits until its batch has confirmed its turn
+  last run
+  victory no
+  member BATCH-m13-cpu-50.lock
+  lock BATCH-m13-cpu-50.lock 1 | pid=50
+  lock MEASURE-WANTED-run-300.lock 3 | batch=BATCH-m13-cpu-50.lock
+  next -
+end

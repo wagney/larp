@@ -1,0 +1,485 @@
+<#
+  test-harness.ps1 - offline unit and integration tests for the larp measurement harness
+  (Porto tasks M4, M9, M15, and M26; adapted from moesuito-dev/victory-native
+  tools/measure/test-harness.ps1 at commit de82dc152f928e74360a0283e1c709933b9efcba,
+  GPL-3.0-or-later, Porto and victory-native contributors).
+
+  Runs entirely in temporary folders under $env:TEMP with synthetic paths only (no machine paths,
+  no game launch, no real queue lock taken).
+
+  Usage: pwsh -NoProfile -File tools/measure/test-harness.ps1
+#>
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Harness.ps1')
+. (Join-Path $PSScriptRoot 'SceneSteps.ps1')
+. (Join-Path $PSScriptRoot 'LoadLedger.ps1')
+. (Join-Path $PSScriptRoot 'WarmSettings.ps1')
+. (Join-Path $PSScriptRoot 'WindowSwitch.ps1')
+. (Join-Path $PSScriptRoot 'FocusGuard.ps1')
+
+$script:failed = 0; $script:passed = 0
+function Check([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($ok) { $script:passed++; Write-Host "ok   $name" } else { $script:failed++; Write-Host "FAIL $name $detail" }
+}
+
+$savedEnv = $env:HARNESS_CONFIG
+$env:HARNESS_CONFIG = $null
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("m26-harness-test-" + [guid]::NewGuid().ToString('n'))
+$scripts = Join-Path $tmp 'ws\repo\tools\measure'
+New-Item -ItemType Directory -Path (Join-Path $tmp 'logs'), $scripts -Force | Out-Null
+
+try {
+    # --- 1. Interference detection & bounded compiler wait ----------------------------------------------------
+    $procs = @(
+        [pscustomobject]@{ Name = 'cargo.exe'; CommandLine = 'cargo build --release' },
+        [pscustomobject]@{ Name = 'rustc.exe'; CommandLine = 'rustc --crate-name larp_gpu' },
+        [pscustomobject]@{ Name = 'link.exe'; CommandLine = 'link.exe /OUT:X:\w\target\release\deps\larp.exe a.rlib' },
+        [pscustomobject]@{ Name = 'link.exe'; CommandLine = 'link.exe /OUT:other.exe other.obj' },
+        [pscustomobject]@{ Name = 'cl.exe'; CommandLine = 'cl.exe /c x.cpp' },
+        [pscustomobject]@{ Name = 'larp_gpu-0123456789abcdef.exe'; CommandLine = ''; Path = 'X:\w\target\debug\deps\larp_gpu-0123456789abcdef.exe' },
+        [pscustomobject]@{ Name = 'build-script-build.exe'; CommandLine = ''; Path = 'X:\w\target\x86_64-pc-windows-msvc\release\build\ring-0123456789abcdef\build-script-build.exe' },
+        [pscustomobject]@{ Name = 'java.exe'; CommandLine = 'java -cp ghidra.jar ghidra.GhidraRun' },
+        [pscustomobject]@{ Name = 'java.exe'; CommandLine = 'java -jar some-other.jar' },
+        [pscustomobject]@{ Name = 'analyzeHeadless.bat'; CommandLine = '' },
+        [pscustomobject]@{ Name = 'notepad.exe'; CommandLine = 'notepad' }
+    )
+    $found = Get-Interference -Processes $procs
+    Check 'interference: detects builds and Ghidra' (($found -join ',') -eq 'build: cl,build: link,build: rustc,build: test build-script-build,build: test larp_gpu-0123456789abcdef,Ghidra: analyzeHeadless.bat,Ghidra: java') ($found -join ',')
+    Check 'interference: ignores unrelated processes' (@(Get-Interference -Processes @([pscustomobject]@{ Name = 'notepad.exe'; CommandLine = '' })).Count -eq 0)
+
+    $idle = @(
+        [pscustomobject]@{ Name = 'cargo.exe'; CommandLine = 'cargo xtask gates'; Path = 'X:\toolchains\rust\bin\cargo.exe' },
+        [pscustomobject]@{ Name = 'cargo-clippy.exe'; CommandLine = 'cargo-clippy clippy' },
+        [pscustomobject]@{ Name = 'xtask.exe'; CommandLine = 'xtask gates'; Path = 'X:\w\target\debug\xtask.exe' },
+        [pscustomobject]@{ Name = 'larp.exe'; CommandLine = 'larp run'; Path = 'X:\w\target\release\larp.exe' }
+    )
+    Check 'interference: idle cargo and larp are not builds' (@(Get-Interference -Processes $idle).Count -eq 0)
+
+    $script:calls = 0
+    $seq = { $script:calls++; if ($script:calls -le 2) { 'build: rustc', 'Ghidra: java' } else { 'Ghidra: java' } }
+    $left = @(Wait-CompilerFree -TimeoutSec 60 -PollSec 0 -List $seq 6>$null)
+    Check 'compiler wait: returns once build finishes (Ghidra does not hold)' ($left.Count -eq 0 -and $script:calls -eq 3)
+    $left = @(Wait-CompilerFree -TimeoutSec 1 -PollSec 0 -List { 'build: rustc' } 6>$null)
+    Check 'compiler wait: bounded timeout names lingering build' (($left -join ',') -eq 'build: rustc')
+
+    # --- 2. auto-run.ps1 AST safety invariants ----------------------------------------------------------------
+    $autoRunPath = Join-Path $PSScriptRoot 'auto-run.ps1'
+    $errs = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($autoRunPath, [ref]$null, [ref]$errs)
+    Check 'auto-run.ps1: parses with zero errors' ($errs.Count -eq 0)
+    $inFinally = {
+        param($node)
+        for ($p = $node.Parent; $p; $p = $p.Parent) {
+            if ($p -is [System.Management.Automation.Language.TryStatementAst] -and $p.Finally -and $p.Finally.Extent.Text -match 'Exit-MachineTurn \$turn') { return $true }
+        }
+        return $false
+    }
+    $waits = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Wait-CompilerFree' }, $true))
+    Check 'auto-run.ps1: bounded compiler wait inside try/finally' ($waits.Count -ge 1 -and @($waits | Where-Object { -not (& $inFinally $_) }).Count -eq 0)
+    $takes = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Enter-MachineTurn' }, $true))
+    Check 'auto-run.ps1: Enter-MachineTurn inside try/finally releasing turn' ($takes.Count -ge 1 -and @($takes | Where-Object { -not (& $inFinally $_) }).Count -eq 0)
+    $onCargo = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Get-Process' -and $a.Extent.Text -match '(?i)\bcargo\b' }, $true))
+    Check 'auto-run.ps1: never waits on cargo.exe' ($onCargo.Count -eq 0)
+    $killAll = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.PipelineAst] -and $a.Extent.Text -match "(?i)Get-Process\s+-Name\s+'(larp|victory)\*?'.*\|\s*Stop-Process" }, $true))
+    Check 'auto-run.ps1: never kills all larp or victory processes' ($killAll.Count -eq 0)
+
+    $arText = Get-Content -Raw -LiteralPath $autoRunPath
+    Check 'auto-run.ps1: has [CmdletBinding()] to reject unknown flags' ($arText -match '\[CmdletBinding\(\)\]')
+    Check 'auto-run.ps1: defaults -LoadKey to Shift' ($arText -match "\[string\]\`$LoadKey = 'Shift'")
+    Check 'auto-run.ps1: prints E21 warm-check blind spot disclaimer' ($arText -match 'E21 blind spot' -and $arText -match 'being made')
+    Check 'auto-run.ps1: restores LARP_CACHE_DIR and LARP_DATA_DIR in finally' ($arText -match '\$cacheDirBefore = \$env:LARP_CACHE_DIR' -and $arText -match 'if \(\$setLarpCacheDir\) \{ \$env:LARP_CACHE_DIR = \$cacheDirBefore \}' -and $arText -match '\$dataDirBefore = \$env:LARP_DATA_DIR' -and $arText -match 'if \(\$setLarpDataDir\) \{ \$env:LARP_DATA_DIR = \$dataDirBefore \}')
+    Check 'auto-run.ps1: pins settings.ini inside try and restores in finally' ($arText -match 'Enter-PinnedSettingsIni' -and $arText -match 'Exit-PinnedSettingsIni \$pinnedSettings')
+    Check 'auto-run.ps1: emits exited-early in RESULT and throws when exited early' ($arText -match 'exited-early=\{6\}' -and $arText -match 'if \(\$exitedEarly\)\s*\{\s*throw ')
+    Check 'auto-run.ps1: aligns LoadLedger cache state (warm/cold/unknown, never not-warm)' ($arText -match '-Cache \$\(if \(\$ledgerCache\) \{ \$ledgerCache \} else \{ ''unknown'' \}\)')
+    $sceneVars = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.VariablePath.UserPath -ieq 'scene' }, $true))
+    Check 'auto-run.ps1: reads $Scene once into $sceneName and never assigns [string]$scene' ($sceneVars.Count -eq 2 -and $arText -match '\$sceneName = \$Scene' -and $arText -match '\$sceneAt = \(Get-Date\)\.ToUniversalTime\(\)') "count=$($sceneVars.Count)"
+    Check 'auto-run.ps1: never wraps $heldKeys in @()' ($arText -notmatch '@\(\$heldKeys\)')
+
+    # --- 3. Stop-LaunchedGame & Test-ExeRenamed ---------------------------------------------------------------
+    $pwsh = (Get-Process -Id $PID).Path
+    $old = Start-Process -FilePath $pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -PassThru -WindowStyle Hidden
+    Start-Sleep -Milliseconds 1200
+    $since = Get-Date
+    Start-Sleep -Milliseconds 1200
+    $new = Start-Process -FilePath $pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -PassThru -WindowStyle Hidden
+    Start-Sleep -Milliseconds 400
+    try {
+        $stopped = @(Stop-LaunchedGame -Since $since -Processes @((Get-Process -Id $old.Id), (Get-Process -Id $new.Id)))
+        Start-Sleep -Milliseconds 400
+        Check 'Stop-LaunchedGame: stops only process started after launch' (($stopped -join ',') -eq "$($new.Id)" -and -not (Get-Process -Id $new.Id -ErrorAction SilentlyContinue) -and (Get-Process -Id $old.Id -ErrorAction SilentlyContinue))
+        $fakeTest = [pscustomobject]@{ Name = 'larp_gpu-0123456789abcdef'; Id = 0; StartTime = (Get-Date) }
+        Check 'Stop-LaunchedGame: ignores cargo test binary' (@(Stop-LaunchedGame -Since $since -Processes @($fakeTest)).Count -eq 0)
+    } finally {
+        foreach ($p in $old, $new) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    $led = Join-Path $tmp 'logs\load-ledger.csv'
+    Check 'renamed exe: no ledger -> no warning' ((Test-ExeRenamed 'larp.exe' $led) -eq '')
+    Set-Content $led -Encoding utf8 -Value @('"id","exe"', '"a","larp.exe"')
+    Check 'renamed exe: same name any case -> no warning' ((Test-ExeRenamed 'LARP.EXE' $led) -eq '')
+    $w = Test-ExeRenamed 'larp-m26.exe' $led
+    Check 'renamed exe: new name warns about cold driver shader cache' ($w -match 'cold' -and $w -match 'larp-m26.exe' -and $w -match "'larp.exe'") $w
+
+    # --- 4. Portable config resolution (harness.psd1, LockDir, LARP_EXE) --------------------------------------
+    $bat = Join-Path $tmp 'run.bat'
+    Set-Content $bat -Encoding ascii -Value @('@echo off', ('set "LOGS_DIR={0}"' -f (Join-Path $tmp 'logs')), 'set "LARP_EXE=X:\b\larp.exe"')
+    Set-Content (Join-Path $tmp 'logs\log01.txt') -Encoding utf8 -Value @('=== RUN HEADER ===', 'title          7952987A, storage X:\data\7952987A/storage (2048 MB)')
+    $c = Get-HarnessConfig -Bat $bat -RestoreSave 'X:\saves\street' -ScriptRoot $scripts
+    Check 'config: resolves logs, LockDir, data, WorkDir, LARP_EXE' ($c.LogsDir -eq (Join-Path $tmp 'logs') -and $c.LockDir -eq (Join-Path $tmp 'bin') -and $c.DataDir -eq 'X:\data\7952987A' -and (Get-LauncherExe $bat) -eq 'X:\b\larp.exe')
+
+    $wsCfg = Join-Path $tmp 'ws\harness.psd1'
+    Set-Content $wsCfg -Encoding utf8 -Value "@{ LogsDir = 'Y:\logs'; LockDir = 'Y:\shared-bin'; CacheDir = 'Y:\cache'; DataDir = 'Y:\data\7952987A'; RestoreSave = 'Y:\saves\s'; Binary = 'Y:\bin\larp.exe'; Game = 'Y:\g\game.exe' }"
+    $c = Get-HarnessConfig -Bat $bat -ScriptRoot $scripts
+    Check 'config: harness.psd1 supports CacheDir, DataDir, and explicit shared LockDir' ($c.LogsDir -eq 'Y:\logs' -and $c.LockDir -eq 'Y:\shared-bin' -and $c.CacheDir -eq 'Y:\cache' -and $c.DataDir -eq 'Y:\data\7952987A' -and $c.Binary -eq 'Y:\bin\larp.exe')
+    Remove-Item $wsCfg
+
+    Check 'Resolve-LarpDataRoot: strips 8-hex title folder and leaves root intact' ((Resolve-LarpDataRoot 'X:\larp-bench\data\7952987A') -eq 'X:\larp-bench\data' -and (Resolve-LarpDataRoot 'X:\larp-bench\data') -eq 'X:\larp-bench\data')
+    $fakeLad = 'C:\Users\example\AppData\Local'
+    Check 'Test-UnderLocalAppData: detects exact/child paths and allows sibling or other drives' (
+        (Test-UnderLocalAppData $fakeLad $fakeLad) -and
+        (Test-UnderLocalAppData 'C:\Users\example\AppData\Local\larp\cache' $fakeLad) -and
+        (-not (Test-UnderLocalAppData 'C:\Users\example\AppData\Local2\cache' $fakeLad)) -and
+        (-not (Test-UnderLocalAppData 'X:\larp-bench\cache' $fakeLad))
+    )
+
+    # Pinned settings.ini backup/restore (existing file and new file)
+    $iniDir = Join-Path $tmp 'ini-existing'
+    New-Item -ItemType Directory -Force -Path $iniDir | Out-Null
+    $origIni = "[picture]`nframe_generation = 2x`n[untested]`nrt_directional_shadows = off`n"
+    [System.IO.File]::WriteAllText((Join-Path $iniDir 'settings.ini'), $origIni, [System.Text.UTF8Encoding]::new($false))
+    $pinState = Enter-PinnedSettingsIni $iniDir
+    $pinnedText = Get-Content -Raw -LiteralPath $pinState.Path
+    Check 'Enter-PinnedSettingsIni: backs up existing file and writes pinned RT/picture settings' (
+        $pinState.Existed -and (Test-Path -LiteralPath $pinState.BackupPath) -and
+        $pinnedText -match 'frame_generation = off' -and $pinnedText -match 'upscaler = fsr' -and
+        $pinnedText -match 'upscaler_mode = performance' -and $pinnedText -match 'resolution = 3840x2160' -and
+        $pinnedText -match 'rt_directional_shadows = default' -and $pinnedText -match 'bvh_quality = default'
+    )
+    Exit-PinnedSettingsIni $pinState
+    Check 'Exit-PinnedSettingsIni: restores exact original settings.ini and removes backup' (
+        (Get-Content -Raw -LiteralPath $pinState.Path) -eq $origIni -and -not (Test-Path -LiteralPath $pinState.BackupPath)
+    )
+    $iniNewDir = Join-Path $tmp 'ini-new'
+    $pinNew = Enter-PinnedSettingsIni $iniNewDir
+    $createdNew = Test-Path -LiteralPath $pinNew.Path
+    Exit-PinnedSettingsIni $pinNew
+    Check 'Exit-PinnedSettingsIni: deletes temporary settings.ini when none existed before' ($createdNew -and -not $pinNew.Existed -and -not (Test-Path -LiteralPath $pinNew.Path))
+
+    $resSpaced = ConvertFrom-ResultLine @(
+        'noise line',
+        'RESULT log=X:\Bench Folder\logs\log06.txt scene=10:38:00 from=10:38:19 to=10:39:27 warm=warm pipelines-made=0 e21-probe=absent exited-early=no black-frames=0 first-after-lit=none sheet=X:\Bench Folder\shots\run-sheet.jpg mem=X:\Bench Folder\logs\log06.mem.csv'
+    )
+    Check 'ConvertFrom-ResultLine: preserves spaces in paths and parses exited-early' (
+        $resSpaced.Log -eq 'X:\Bench Folder\logs\log06.txt' -and
+        $resSpaced.SceneAt -eq '10:38:00' -and
+        $resSpaced.From -eq '10:38:19' -and
+        $resSpaced.To -eq '10:39:27' -and
+        $resSpaced.Warm -eq 'warm' -and
+        $resSpaced.ExitedEarly -eq 'no' -and
+        $resSpaced.Sheet -eq 'X:\Bench Folder\shots\run-sheet.jpg' -and
+        $resSpaced.Mem -eq 'X:\Bench Folder\logs\log06.mem.csv'
+    ) ($resSpaced | ConvertTo-Json -Compress)
+
+    $resEarly = ConvertFrom-ResultLine @(
+        'RESULT log=X:\logs\crash01.txt scene=10:00:10 from=10:00:40 to=10:01:10 warm=warm pipelines-made=0 e21-probe=absent exited-early=yes black-frames=0 first-after-lit=none sheet=none mem=none'
+    )
+    $vOk = Test-RunResultAccepted -ExitCode 0 -Result $resSpaced
+    $vEarly0 = Test-RunResultAccepted -ExitCode 0 -Result $resEarly
+    $vEarly1 = Test-RunResultAccepted -ExitCode 1 -Result $resEarly
+    $vFail = Test-RunResultAccepted -ExitCode 1 -Result $resSpaced
+    Check 'Test-RunResultAccepted: rejects exited-early=yes even at exit 0 and accepts clean runs' (
+        $vOk.Accepted -and (-not $vEarly0.Accepted) -and $vEarly0.Reason -eq 'exited-early' -and
+        (-not $vEarly1.Accepted) -and $vEarly1.Reason -eq 'exited-early' -and (-not $vFail.Accepted)
+    )
+
+    # Measure-WarmWindow: release gauge, diagnostics made_without delta, and PR #15 porto-e21probe
+    $wReleaseClean = Measure-WarmWindow -FromUtc '10:01:00' -ToUtc '10:01:15' -LogLines @(
+        '2026-12-06T10:00:05.000000Z  INFO larp_gpu::host: 10.0 fps, 100.0 ms/frame (1.0 ms preparing: copies 0.0 ms 0.0 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 13 draws/frame; dropped per frame: 0 without a host pipeline (9 being made), 0 indirect executions',
+        '2026-12-06T10:01:05.000000Z  INFO larp_gpu::host: 25.0 fps, 40.0 ms/frame (18.0 ms preparing: copies 1.0 ms 8.0 MB; 19.0 ms on the GPU; 0.2 ms copying back 0.3 MB), 4200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions'
+    )
+    Check 'Measure-WarmWindow: release clean run is warm, ledger=warm, shader misses unknown ($null), omits dead pipeline blobs counter' (
+        $wReleaseClean.IsWarm -and $wReleaseClean.WarmState -eq 'warm' -and $wReleaseClean.LedgerCache -eq 'warm' -and
+        $wReleaseClean.PipelinesMade -eq 0 -and $wReleaseClean.E21ProbeVal -eq 'absent' -and
+        $null -eq $wReleaseClean.ShaderMisses -and
+        $wReleaseClean.CountersDesc -eq "larp_gpu::host 'being made'"
+    )
+
+    $wDiagDelta = Measure-WarmWindow -FromUtc '10:01:00' -ToUtc '10:01:15' -LogLines @(
+        '2026-12-06T10:00:30.000000Z DEBUG larp_gpu::pipeline::blobs: pipeline blobs since the start: at="the diagnostics report" loaded_with_blob=100 made_without=12',
+        '2026-12-06T10:01:05.000000Z  INFO larp_gpu::host: 25.0 fps, 40.0 ms/frame (18.0 ms preparing: copies 1.0 ms 8.0 MB; 19.0 ms on the GPU; 0.2 ms copying back 0.3 MB), 4200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions',
+        '2026-12-06T10:01:08.000000Z DEBUG larp_gpu::queue: shaders: from the cache and translated so far hits=420 misses=7',
+        '2026-12-06T10:01:10.000000Z DEBUG larp_gpu::pipeline::blobs: pipeline blobs since the start: at="the diagnostics report" loaded_with_blob=100 made_without=15'
+    )
+    Check 'Measure-WarmWindow: diagnostics made_without delta + real shaders: misses line marks not-warm and ledger=cold' (
+        (-not $wDiagDelta.IsWarm) -and $wDiagDelta.BlobsDiagSeen -and $wDiagDelta.BlobsMadeDelta -eq 3 -and
+        $wDiagDelta.PipelinesMade -eq 3 -and $wDiagDelta.ShaderMisses -eq 7 -and $wDiagDelta.LedgerCache -eq 'cold'
+    )
+
+    $wE21Silent = Measure-WarmWindow -FromUtc '10:01:00' -ToUtc '10:01:15' -LogLines @(
+        '2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play',
+        '2026-12-06T10:00:40.000000Z  INFO porto_e21probe: e21: the boot, until the title got its input: makes: drawing threads 0 in 0.0 ms (longest 0.0), workers 50 in 120.0 ms (longest 5.0), other 0 in 0.0 ms (longest 0.0); drawing threads'' waits 0 in 0.0 ms (longest 0.0); translations 10 in 8.0 ms (longest 1.0) (cache 10 found, 0 missed, 0 written), 0 in 0.0 ms (longest 0.0) of them outside a make; driver: with a blob 50 in 90.0 ms (longest 3.0), compiled 0 in 0.0 ms (longest 0.0); blob reads 50 in 2.0 ms (longest 0.1); new blobs 0 in 0.0 ms (longest 0.0)',
+        '2026-12-06T10:01:05.000000Z  INFO larp_gpu::host: 25.0 fps, 40.0 ms/frame (18.0 ms preparing: copies 1.0 ms 8.0 MB; 19.0 ms on the GPU; 0.2 ms copying back 0.3 MB), 4200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions'
+    )
+    Check 'Measure-WarmWindow: PR #15 E21 active with silent window -> warm and e21_probe=0' (
+        $wE21Silent.IsWarm -and $wE21Silent.E21Active -and $wE21Silent.E21ProbeVal -eq '0' -and $wE21Silent.E21Makes -eq 0
+    )
+
+    $wE21Play = Measure-WarmWindow -FromUtc '10:01:00' -ToUtc '10:01:15' -LogLines @(
+        '2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play',
+        '2026-12-06T10:01:04.000000Z  INFO porto_e21probe: kind="graphics" who="drawing" translations=2 cache_found=0 cache_missed=2 e21: a pipeline made in play',
+        '2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 1 in 42.0 ms (longest 42.0), workers 0 in 0.0 ms (longest 0.0), other 0 in 0.0 ms (longest 0.0); drawing threads'' waits 1 in 42.0 ms (longest 42.0); translations 2 in 15.0 ms (longest 8.0) (cache 0 found, 2 missed, 2 written), 0 in 0.0 ms (longest 0.0) of them outside a make; driver: with a blob 0 in 0.0 ms (longest 0.0), compiled 1 in 27.0 ms (longest 27.0); blob reads 1 in 0.1 ms (longest 0.1); new blobs 1 in 1.0 ms (longest 1.0)'
+    )
+    Check 'Measure-WarmWindow: PR #15 E21 make + 5s line does not double-count and marks not-warm' (
+        (-not $wE21Play.IsWarm) -and $wE21Play.E21Makes -eq 1 -and $wE21Play.E21Translations -eq 2 -and
+        $wE21Play.PipelinesMade -eq 1 -and $wE21Play.LedgerCache -eq 'cold'
+    )
+
+    # --- 5. ADR 0040 scenes, Shift key, larp_gpu::host draw series, dry checkpoints ---------------------------
+    $kShift = Get-SceneKey 'Shift'
+    $kLShift = Get-SceneKey 'LShift'
+    $kRShift = Get-SceneKey 'RShift'
+    Check 'scene key: Shift uses VK_LSHIFT 0xA0 / scan 0x2A for larp gameinput' ($kShift.Name -eq 'SHIFT' -and $kShift.Vk -eq 0xA0 -and $kShift.Scan -eq 0x2A -and -not $kShift.Ext -and $kLShift.Vk -eq 0xA0 -and $kRShift.Vk -eq 0xA1)
+    $kA = Get-SceneKey 'a'
+    Check 'scene key: A is 0x41/0x1E' ($kA.Vk -eq 0x41 -and $kA.Scan -eq 0x1E)
+    $kR = Get-SceneKey 'right'
+    Check 'scene key: arrow is extended' ($kR.Vk -eq 0x27 -and $kR.Ext)
+
+    $holdQueued = @(
+        "2026-12-06T10:00:01.000000Z  INFO larp_gpu::pipeline::make: pipelines: those of the title's creations in earlier runs are queued listed=80000 queued=80000",
+        '2026-12-06T10:00:05.000000Z  INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame (0.2 ms preparing: copies 0.0 ms 0.0 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 13 draws/frame; dropped per frame: 0 without a host pipeline (4926 being made), 0 indirect executions'
+    )
+    $holdReleased = $holdQueued + @(
+        '2026-12-06T10:00:20.000000Z  INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input made=80000 loaded_with_blob=2600 skipped_with_blob=77400 created_without_blob=0'
+    )
+    Check 'startup pipeline hold: true while queued or being made > 0' ((Test-StartupPipelineHold $holdQueued) -and (Test-StartupPipelineHold @($holdQueued[1])))
+    Check 'startup pipeline hold: false once released or absent' ((-not (Test-StartupPipelineHold $holdReleased)) -and (-not (Test-StartupPipelineHold @('2026-12-06T10:00:05.000000Z  INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame (0.1 ms preparing: copies 0.0 ms 0.0 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 13 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions'))))
+
+    $catalogue = Read-SceneCatalogue
+    foreach ($n in 'street', 'interior', 'balcony', 'dense', 'cutscene', 'menus', 'saveload', 'driving-manual') {
+        $sc = Get-Scene -Name $n
+        Check "catalogue: scene '$n' loads with Series X default" ($sc.Console -eq 'series-x' -and [bool]$sc.Valid -and $sc.Save -match '^[A-Za-z0-9_.-]+$')
+    }
+    $cut = Get-Scene -Name 'cutscene'
+    Check 'cutscene: BootSteps uses Shift (larp start-screen load key)' ($cut.BootSteps -match '\bShift\b' -and $cut.BootSteps -notmatch '\bEnter\b') $cut.BootSteps
+    $bal = Get-Scene -Name 'balcony'
+    $den = Get-Scene -Name 'dense'
+    Check 'balcony & dense alias: frozen save digest and draw mark' ($bal.Save -eq 'balcony' -and $bal.DrawMark.Draws -eq 10000 -and $den.AliasOf -eq 'balcony')
+
+    $larpLines = @(
+        '2026-12-06T10:00:05.123456Z  INFO larp_gpu::host: 24.5 fps, 40.8 ms/frame (18.2 ms preparing: copies 1.4 ms 12.0 MB; 19.5 ms on the GPU; 0.3 ms copying back 0.5 MB), 11250 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions',
+        '2026-12-06T10:00:10.123456Z  INFO larp_gpu::host: 24.0 fps, 41.6 ms/frame (18.5 ms preparing: copies 1.4 ms 12.0 MB; 19.8 ms on the GPU; 0.3 ms copying back 0.5 MB), 11400 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions',
+        '2026-12-06T10:00:15.123456Z  INFO larp_gpu::host: 23.8 fps, 42.0 ms/frame (19.0 ms preparing: copies 1.4 ms 12.0 MB; 20.0 ms on the GPU; 0.3 ms copying back 0.5 MB), 11500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions',
+        '2026-12-06T10:00:16.000000Z  INFO larp_gpu::frame: ignored 99 draws/frame'
+    )
+    $ds = Read-DrawSeries $larpLines
+    $hold = Find-DrawHold $ds 10000 10
+    Check 'Read-DrawSeries & Find-DrawHold: reads larp_gpu::host lines and detects 10 s hold' ($ds.Count -eq 3 -and $ds[0].Draws -eq 11250 -and $hold.Reached -and $hold.Peak -eq 11500)
+
+    # LoadLedger parses larp log header, LARP_* switches, and larp_gpu::host scene reach
+    $logSample = Join-Path $tmp 'logs\sample-larp.txt'
+    Set-Content -LiteralPath $logSample -Encoding utf8 -Value @(
+        '=== RUN HEADER ===',
+        'Git       : control@c19ab54',
+        '--- Active LARP_* env ---',
+        'LARP_CONSOLE=series-x',
+        'LARP_FRAME_GENERATION=0',
+        'LARP_V16_OPT=1',
+        'LARP_EXE=X:\bin\larp.exe',
+        '==================',
+        '2026-12-06T10:00:04.000000Z DEBUG larp_gpu::queue: shaders: from the cache and translated so far hits=100 misses=4',
+        $larpLines[0]
+    )
+    $facts = Get-LogFacts (Read-Shared $logSample)
+    Check 'LoadLedger: parses Active LARP_* env, LARP_EXE, real shaders: misses, and task switch' ($facts.Exe -eq 'X:\bin\larp.exe' -and $facts.Misses -eq 4 -and (Get-OnSwitches $facts.Env) -eq 'LARP_V16_OPT=1' -and (Get-SceneReached (Read-Shared $logSample) $facts 300))
+
+    $ledgerTestCsv = Join-Path $tmp 'logs\ledger-warn-test.csv'
+    $warnMsgs = @(Add-LedgerRow $ledgerTestCsv ([pscustomobject]@{ id = 't1'; started_utc = '2026-12-06T10:00:00Z'; outcome = 'loaded' }) 3>&1 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+    Check 'LoadLedger: Add-LedgerRow writes CSV with zero deprecation warnings' ((Test-Path -LiteralPath $ledgerTestCsv) -and $warnMsgs.Count -eq 0) ($warnMsgs -join '; ')
+
+    # Synthetic bitmap checkpoints for menus scene
+    Add-Type -AssemblyName System.Drawing
+    function New-TestFrame([string]$kind) {
+        $b = New-Object System.Drawing.Bitmap 320, 180
+        $rnd = New-Object System.Random 7
+        for ($y = 0; $y -lt 180; $y++) { for ($x = 0; $x -lt 320; $x++) {
+            if ($kind -eq 'menu' -and $x -lt 93) {
+                $item = ($y -ge 76 -and $y -lt 84) -or ($y -ge 92 -and $y -lt 100)
+                $c = if ($item -and $x -gt 8 -and $x -lt 70) { 230 } else { 34 }
+                $b.SetPixel($x, $y, [System.Drawing.Color]::FromArgb($c, $c, $c + 2))
+            } else {
+                $v = if ($kind -eq 'map') { $rnd.Next(150, 230) } else { $rnd.Next(0, 230) }
+                $b.SetPixel($x, $y, [System.Drawing.Color]::FromArgb($v, [Math]::Min(255, $v + 20), $v))
+            }
+        } }
+        $b
+    }
+    $menusScene = Get-Scene -Name 'menus'
+    $d = Invoke-SceneDry $menusScene { param($c) New-TestFrame $(if ($c -eq 'pause') { 'menu' } else { $c }) } { param($c) switch ($c) { 'world' { 3000 } 'map' { 316 } default { 90 } } }
+    Check 'menus dry: reaches window when checkpoints match' ($d.Ok -and ($d.Trace -join '|') -match 'expect world ok.*tap ESC.*expect pause ok.*tap ENTER.*expect map ok.*measure')
+
+    # --- 6. control.cmd dry run with stand-in executables -----------------------------------------------------
+    $cmdLogs = Join-Path $tmp 'cmd-logs'
+    $saved = @{}
+    foreach ($k in 'HARNESS_BINARY', 'HARNESS_GAME', 'HARNESS_LOGS', 'HARNESS_CACHE_DIR', 'HARNESS_DATA_DIR', 'HARNESS_WORKDIR', 'HARNESS_SHADER_REPLACE', 'HARNESS_SHA', 'HARNESS_SWITCHES', 'HARNESS_CONSOLE', 'HARNESS_NOTE', 'LARP_BIN_DIR', 'LARP_SHADER_DIR', 'LARP_DLSS_PATH', 'LARP_FSR_PATH', 'LARP_M99_STALE') {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k)
+    }
+    try {
+        $stand = Join-Path $env:SystemRoot 'System32\whoami.exe'
+        $exit7 = Join-Path $tmp 'exit7.cmd'
+        Set-Content -LiteralPath $exit7 -Encoding ascii -Value "@echo off`r`necho fake-exit-7`r`nexit /b 7"
+        $env:HARNESS_BINARY = $stand; $env:HARNESS_GAME = $stand; $env:HARNESS_LOGS = $cmdLogs; $env:HARNESS_WORKDIR = $tmp
+        $env:HARNESS_CACHE_DIR = 'X:\bench-cache'; $env:HARNESS_DATA_DIR = 'X:\bench-data'
+        $env:HARNESS_SHA = 'c19ab54'; $env:HARNESS_NOTE = 'unit-test'; $env:HARNESS_CONSOLE = ''; $env:HARNESS_SWITCHES = ''
+        $env:LARP_BIN_DIR = 'X:\bin'; $env:LARP_SHADER_DIR = 'X:\nonexistent-shader-dir'
+        $env:LARP_DLSS_PATH = 'X:\bin\dlss'; $env:LARP_FSR_PATH = 'X:\bin\fsr'; $env:LARP_M99_STALE = '1'
+        & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
+        $env:HARNESS_SWITCHES = 'LARP_M25_TIMINGS=1;LARP_V16_OPT=on'
+        & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
+        $env:HARNESS_SWITCHES = ''; $env:HARNESS_CONSOLE = 'series-s'
+        & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
+        $env:HARNESS_CONSOLE = ''; $env:HARNESS_BINARY = $exit7
+        & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
+        $rcExit7 = $LASTEXITCODE
+
+        # Negative guards: refuse missing HARNESS_CACHE_DIR, missing HARNESS_DATA_DIR, or %LOCALAPPDATA% paths
+        $env:HARNESS_BINARY = $stand
+        $env:HARNESS_CACHE_DIR = ''
+        $missingCacheOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
+        $rcMissingCache = $LASTEXITCODE
+        $env:HARNESS_CACHE_DIR = 'X:\bench-cache'; $env:HARNESS_DATA_DIR = ''
+        $missingDataOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
+        $rcMissingData = $LASTEXITCODE
+        $env:HARNESS_DATA_DIR = 'X:\bench-data'
+        $env:HARNESS_CACHE_DIR = Join-Path $env:LOCALAPPDATA 'larp\cache'
+        $ladCacheOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
+        $rcLadCache = $LASTEXITCODE
+        $env:HARNESS_CACHE_DIR = 'X:\bench-cache'
+        $env:HARNESS_DATA_DIR = Join-Path $env:LOCALAPPDATA 'larp\data'
+        $ladDataOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
+        $rcLadData = $LASTEXITCODE
+
+        $h1 = Get-Content (Join-Path $cmdLogs 'log01.txt') -ErrorAction SilentlyContinue
+        $h2 = Get-Content (Join-Path $cmdLogs 'log02.txt') -ErrorAction SilentlyContinue
+        $h3 = Get-Content (Join-Path $cmdLogs 'log03.txt') -ErrorAction SilentlyContinue
+        Check 'control.cmd: pins full measurement env (FG=off, FSR, 0.5, 4K, 60 fps, en, explicit cache/data)' (
+            $h1 -contains 'Git       : control@c19ab54' -and
+            $h1 -contains 'Console   : series-x' -and
+            $h1 -contains 'LARP_FRAME_GENERATION=off' -and
+            $h1 -contains 'LARP_UPSCALER=fsr' -and
+            $h1 -contains 'LARP_UPSCALER_SCALE=0.5' -and
+            $h1 -contains 'LARP_RESOLUTION=3840x2160' -and
+            $h1 -contains 'LARP_FRAME_RATE=60' -and
+            $h1 -contains 'LARP_LANGUAGE=en' -and
+            $h1 -contains 'LARP_CACHE_DIR=X:\bench-cache' -and
+            $h1 -contains 'LARP_DATA_DIR=X:\bench-data' -and
+            $h1 -contains "LARP_EXE=$stand"
+        ) ($h1 -join "`n")
+        Check 'control.cmd: preserves LARP_BIN_DIR + DLSS/FSR paths and clears nonexistent LARP_SHADER_DIR + stale vars' (
+            $h1 -contains 'LARP_BIN_DIR=X:\bin' -and
+            $h1 -contains 'LARP_DLSS_PATH=X:\bin\dlss' -and
+            $h1 -contains 'LARP_FSR_PATH=X:\bin\fsr' -and
+            -not ($h1 -contains 'LARP_SHADER_DIR=X:\nonexistent-shader-dir') -and
+            -not ($h1 -contains 'LARP_M99_STALE=1')
+        ) ($h1 -join "`n")
+        Check 'control.cmd: applies HARNESS_SWITCHES cleanly' ($h2 -contains 'LARP_M25_TIMINGS=1' -and $h2 -contains 'LARP_V16_OPT=on') ($h2 -join "`n")
+        Check 'control.cmd: honors HARNESS_CONSOLE=series-s' ($h3 -contains 'Console   : series-s' -and $h3 -contains 'LARP_CONSOLE=series-s') ($h3 -join "`n")
+        Check 'control.cmd: preserves exact child exit code across Tee-Object' ($rcExit7 -eq 7) "got $rcExit7"
+        Check 'control.cmd: refuses missing HARNESS_CACHE_DIR or HARNESS_DATA_DIR' ($rcMissingCache -ne 0 -and $missingCacheOut -match 'HARNESS_CACHE_DIR' -and $rcMissingData -ne 0 -and $missingDataOut -match 'HARNESS_DATA_DIR') "$rcMissingCache/$rcMissingData"
+        Check 'control.cmd: refuses HARNESS_CACHE_DIR and HARNESS_DATA_DIR under %LOCALAPPDATA%' ($rcLadCache -ne 0 -and $ladCacheOut -match 'LOCALAPPDATA' -and $rcLadData -ne 0 -and $ladDataOut -match 'LOCALAPPDATA') "cache=$rcLadCache data=$rcLadData"
+    } finally {
+        foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+    }
+
+    # --- 7. WarmSettings.ps1 manifest round-trip --------------------------------------------------------------
+    $ctrlSettings = Get-ControlSettings
+    Check 'WarmSettings: reads full pinned control.cmd LARP_* settings' (
+        $ctrlSettings['LARP_FRAME_GENERATION'] -eq 'off' -and
+        $ctrlSettings['LARP_UPSCALER'] -eq 'fsr' -and
+        $ctrlSettings['LARP_UPSCALER_SCALE'] -eq '0.5' -and
+        $ctrlSettings['LARP_RESOLUTION'] -eq '3840x2160' -and
+        $ctrlSettings['LARP_FRAME_RATE'] -eq '60' -and
+        $ctrlSettings['LARP_LANGUAGE'] -eq 'en' -and
+        $ctrlSettings['LARP_CONSOLE'] -eq 'series-x'
+    )
+    $childEnv = @{ LARP_BIN_DIR = 'X:\bin'; LARP_DLSS_PATH = 'X:\bin\dlss'; LARP_FSR_PATH = 'X:\bin\fsr'; LARP_PRELOAD = '1'; LARP_OLD = '1' }
+    $envOnly = Get-EnvSettings $childEnv
+    Set-ChildSettings $childEnv $ctrlSettings
+    Check 'WarmSettings: preserves path (incl. LARP_BIN_DIR) and LARP_PRELOAD vars without hashing them as cache variants' ((-not $envOnly.Contains('LARP_BIN_DIR')) -and (-not $envOnly.Contains('LARP_DLSS_PATH')) -and (-not $envOnly.Contains('LARP_PRELOAD')) -and $childEnv['LARP_BIN_DIR'] -eq 'X:\bin' -and $childEnv['LARP_DLSS_PATH'] -eq 'X:\bin\dlss' -and $childEnv['LARP_PRELOAD'] -eq '1' -and -not $childEnv.ContainsKey('LARP_OLD'))
+    $cacheDir = Join-Path $tmp 'cache'
+    $runSw = Get-RunSettings 'LARP_V16_OPT=1'
+    $mPath = Write-WarmManifest -CacheDir $cacheDir -Source 'unit-test' -Settings $runSw -Command 'LARP_PRELOAD=1 larp run' -Task 'warm'
+    Check 'WarmSettings: writes manifest and matches same settings' ((Test-Path $mPath) -and (Get-WarmVerdict $cacheDir $runSw) -match 'warmed with this run''s settings')
+    Check 'WarmSettings: flags differing settings' ((Get-WarmVerdict $cacheDir (Get-RunSettings 'LARP_V16_OPT=0')) -match 'differs in LARP_V16_OPT')
+
+    # --- 8. sysmem-sampler.ps1 live offline test --------------------------------------------------------------
+    $memCsv = Join-Path $tmp 'mem.csv'; $memStop = "$memCsv.stop"; $memReady = "$memCsv.ready"
+    $targetProc = Start-Process -FilePath $pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 20' -PassThru -WindowStyle Hidden
+    try {
+        $ms = Start-Process -FilePath $pwsh -ArgumentList ('-NoProfile -File "{0}" -Out "{1}" -StopFile "{2}" -Ready "{3}" -ProcessId {4} -EverySec 1 -MaxSec 20' -f (Join-Path $PSScriptRoot 'sysmem-sampler.ps1'), $memCsv, $memStop, $memReady, $targetProc.Id) -WindowStyle Hidden -PassThru
+        for ($i = 0; $i -lt 40 -and -not (Test-Path -LiteralPath $memReady); $i++) { Start-Sleep -Milliseconds 150 }
+        Start-Sleep -Seconds 2
+        New-Item -ItemType File -Force -Path $memStop | Out-Null
+        [void]$ms.WaitForExit(10000)
+        $mRows = @(Import-Csv -LiteralPath $memCsv)
+        Check 'sysmem-sampler: records process private_gb and ws_gb without elevation' ($mRows.Count -ge 1 -and [double]$mRows[0].private_gb -gt 0 -and [double]$mRows[0].ws_gb -gt 0 -and [int]$mRows[0].pid -eq $targetProc.Id) ($mRows | ConvertTo-Csv | Out-String)
+    } finally {
+        if ($targetProc -and -not $targetProc.HasExited) { Stop-Process -Id $targetProc.Id -Force -ErrorAction SilentlyContinue }
+    }
+
+    # --- 9. contact-sheet.ps1 live offline test ---------------------------------------------------------------
+    $shotDir = Join-Path $tmp 'shots'
+    New-Item -ItemType Directory -Force -Path $shotDir | Out-Null
+    $shotPrefix = Join-Path $shotDir 'testshot'
+    foreach ($idx in 1..6) {
+        $bmp = New-TestFrame 'world'
+        $bmp.Save(("{0}-t10000{1}.png" -f $shotPrefix, $idx), [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+    }
+    $sheetFile = Join-Path $shotDir 'testshot-sheet.jpg'
+    $csOut = & $pwsh -NoProfile -File (Join-Path $PSScriptRoot 'contact-sheet.ps1') -Prefix $shotPrefix -Out $sheetFile -Count 6 -Cols 3 -TileWidth 320 2>&1 | Out-String
+    Check 'contact-sheet: generates non-empty JPEG from periodic PNGs' ($LASTEXITCODE -eq 0 -and (Test-Path $sheetFile) -and (Get-Item $sheetFile).Length -gt 1000 -and $csOut -match '6 of 6 captures') $csOut
+
+    # --- 10. auto-run.ps1, ab-run.ps1, smoke-pr.ps1 pre-flight & -DryRun tests --------------------------------
+    $isolated = Join-Path $tmp 'isolated.psd1'
+    Set-Content $isolated -Encoding utf8 -Value ("@{{ LogsDir = '{0}'; LockDir = '{1}' }}" -f (Join-Path $tmp 'logs'), (Join-Path $tmp 'bin'))
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -LoadTimeoutSec 1 2>&1 | Out-String
+    Check 'auto-run: missing Binary/Game stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'Binary')
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -DataDir 'X:\data\7952987A' -LoadTimeoutSec 1 2>&1 | Out-String
+    Check 'auto-run: missing CacheDir stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'CacheDir') $out
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -CacheDir 'X:\cache' -LoadTimeoutSec 1 2>&1 | Out-String
+    Check 'auto-run: missing DataDir stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'DataDir') $out
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -CacheDir (Join-Path $env:LOCALAPPDATA 'larp\cache') -DataDir 'X:\data\7952987A' -LoadTimeoutSec 1 2>&1 | Out-String
+    Check 'auto-run: refuses CacheDir under %LOCALAPPDATA% before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'LOCALAPPDATA') $out
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -CacheDir 'X:\cache' -DataDir (Join-Path $env:LOCALAPPDATA 'larp\data\7952987A') -LoadTimeoutSec 1 2>&1 | Out-String
+    Check 'auto-run: refuses DataDir under %LOCALAPPDATA% before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'LOCALAPPDATA') $out
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -NotARealFlag 'x' 2>&1 | Out-String
+    Check 'auto-run: rejects unknown parameter via [CmdletBinding()]' ($LASTEXITCODE -ne 0 -and $out -match 'NotARealFlag')
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Bat (Join-Path $PSScriptRoot 'control.cmd') -Scene 'no-such-scene' 2>&1 | Out-String
+    Check 'auto-run: unknown scene stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'unknown scene')
+
+    $abPath = Join-Path $PSScriptRoot 'ab-run.ps1'
+    $abText = Get-Content -Raw -LiteralPath $abPath
+    Check 'ab-run: rejects exited-early runs via Test-RunResultAccepted and surfaces failed slots' ($abText -match 'Test-RunResultAccepted' -and $abText -match 'exited-early' -and $abText -match 'Rejected / failed slots')
+    $abDry = & $pwsh -NoProfile -File $abPath -Config $isolated -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -Task 'v16' -Switch 'LARP_V16_OPT=1' -Scene 'street' -DryRun 2>&1 | Out-String
+    Check 'ab-run: -DryRun validates interleaved 3x300s ABBA schedule and shows CacheDir/DataDir' ($LASTEXITCODE -eq 0 -and $abDry -match 'Batch task : ab-v16' -and $abDry -match 'CacheDir   : X:\\cache' -and $abDry -match 'off, on, on, off, off, on' -and $abDry -match '3x300 s') $abDry
+    $abBase = & $pwsh -NoProfile -File $abPath -Config $isolated -Task 'm26-balcony' -BaselineOnly -Scene 'balcony' -DryRun 2>&1 | Out-String
+    Check 'ab-run: -BaselineOnly -DryRun works for single-arm balcony battery' ($LASTEXITCODE -eq 0 -and $abBase -match 'Scene      : balcony' -and $abBase -match 'off, off, off') $abBase
+    $abShort = & $pwsh -NoProfile -File $abPath -Config $isolated -Task 'v16' -Switch 'LARP_V16_OPT=1' -Runs 1 -DryRun 2>&1 | Out-String
+    Check 'ab-run: refuses < 3 runs without -AllowShort' ($LASTEXITCODE -ne 0 -and $abShort -match 'at least 3 runs')
+
+    $smokePath = Join-Path $PSScriptRoot 'smoke-pr.ps1'
+    $smokeText = Get-Content -Raw -LiteralPath $smokePath
+    Check 'smoke-pr: checks Test-RunResultAccepted, prints Exited early, and fails on early exit' ($smokeText -match 'Test-RunResultAccepted' -and $smokeText -match 'Exited early:' -and $smokeText -match 'smoke run FAILED: game exited early')
+    $smPass = & $pwsh -NoProfile -File $smokePath -Config $isolated -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -Task 'm25' -Switches 'LARP_M25_TIMINGS=1' -SmokeKind 'pass-through' -CheckInert -DryRun 2>&1 | Out-String
+    Check 'smoke-pr: pass-through -DryRun sizes to 120 s / 18 s / 8 tiles and shows CacheDir' ($LASTEXITCODE -eq 0 -and $smPass -match 'CacheDir    : X:\\cache' -and $smPass -match '120 s, shots every 18 s' -and $smPass -match '8 tiles') $smPass
+    $smGpu = & $pwsh -NoProfile -File $smokePath -Config $isolated -Task 'v21c' -Switches 'LARP_V21C_COMPUTE=1' -SmokeKind 'gpu-state' -MetricPattern 'v21c:' -DryRun 2>&1 | Out-String
+    Check 'smoke-pr: gpu-state -DryRun sizes to 300 s / 15 s / 6 tiles' ($LASTEXITCODE -eq 0 -and $smGpu -match '300 s, shots every 15 s' -and $smGpu -match '6 tiles') $smGpu
+
+    Check 'isolated tests took zero queue locks' (-not (Get-ChildItem (Join-Path $tmp 'bin') -Filter '*.lock' -ErrorAction SilentlyContinue))
+} finally {
+    $env:HARNESS_CONFIG = $savedEnv
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+}
+
+Write-Host ("{0} passed, {1} failed" -f $script:passed, $script:failed)
+exit $(if ($script:failed) { 1 } else { 0 })
