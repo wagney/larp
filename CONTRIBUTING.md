@@ -21,6 +21,7 @@ Decided by the maintainer on 2026-12-06: the same route as `moesuito-dev/porto` 
 - **The PR body:**
   - what changes and why;
   - the switch that holds the change (`LARP_<ID>_<NAME>`, off by default; [`AGENTS.md`](AGENTS.md), rule 8), or why there is none;
+  - the registry files it adds, never a row in a shared table: `docs/fork/switches/<SWITCH_NAME>.md` for a new switch ([`docs/fork/SWITCHES.md`](docs/fork/SWITCHES.md)) and `docs/fork/porto-lines/<ID>.md` for the upstream files it touches with `// porto:` lines ([`docs/fork/SYNC.md`](docs/fork/SYNC.md));
   - what was measured, and how (Series X, no frame generation);
   - the summary of `cargo xtask gates`.
 - **Commits:**

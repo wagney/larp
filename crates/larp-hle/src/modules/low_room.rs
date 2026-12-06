@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Memory::{
     VirtualFree, VirtualQuery,
 };
 
-/// The switch (`docs/fork/SWITCHES.md`).
+/// The switch (`docs/fork/switches/LARP_LOW_ROOM_MB.md`).
 pub const SWITCH: &str = "LARP_LOW_ROOM_MB";
 
 const MIB: usize = 1 << 20;

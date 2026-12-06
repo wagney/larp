@@ -23,7 +23,7 @@ Upstream merges must stay cheap, so our changes live apart from larp's code:
 | Our git hooks | `.githooks/` |
 
 - When larp's own code has to change, keep it to a few lines that call into our crate.
-- Mark each such line with a `// porto:` comment, and list the upstream files we touch in [`docs/fork/SYNC.md`](docs/fork/SYNC.md).
+- Mark each such line with a `// porto:` comment, and list the upstream files your task touches in its own file, `docs/fork/porto-lines/<ID>.md` ([`docs/fork/SYNC.md`](docs/fork/SYNC.md), "Files of ours that touch upstream's"). One file per task, no shared table: open PRs do not conflict on it.
 - Never reformat, reorder or rename larp's code: every changed line is a future merge conflict. Upstream is not rustfmt-clean, and the gates format-check only our own code.
 
 ## Rules
@@ -51,7 +51,7 @@ Upstream merges must stay cheap, so our changes live apart from larp's code:
    - Name it `LARP_<ID>_<NAME>`, where `<ID>` is the Porto task ID (for example `LARP_M25_TIMINGS`).
    - With the switch off, larp's original path runs unchanged; keep it intact beside the new one.
    - It stays off by default until an A/B on Series X without frame generation proves it. Turning it on by default is a separate PR (Porto's PR class C).
-   - Register it in [`docs/fork/SWITCHES.md`](docs/fork/SWITCHES.md) (name, default, task, owner, PR, expiry), not in upstream's `docs/environment-variables.md`, so syncs stay clean. It expires 14 days after M26 (the harness) merges and is removed if it has no A/B by then.
+   - Register it with its own file, `docs/fork/switches/<SWITCH_NAME>.md` (name, default, task, owner, PR, expiry, notes; the template is in [`docs/fork/SWITCHES.md`](docs/fork/SWITCHES.md)), not in upstream's `docs/environment-variables.md`, so syncs stay clean and open PRs do not conflict on a shared table. It expires 14 days after M26 (the harness) merges and is removed if it has no A/B by then.
 9. **One writer per large file, per PR.** Declare the files in the claim on the task's Porto issue (`-Files`); a file held by an open PR is not edited by another.
    - `larp-gpu`, the files over ~2,000 lines: `host.rs`, `draw.rs`, `rt.rs`, `texevents.rs`, `shadow.rs`, `descriptor/host.rs`, `resource.rs`, `list.rs`, `mips.rs`, `descriptor/stage.rs`, `passrec.rs`, `dlssfg.rs` (all under `crates/larp-gpu/src/`).
    - The shader translator: every file under `crates/larp-shader/src/`.

@@ -99,26 +99,28 @@ git diff --name-status origin/upstream-nvidia origin/upstream-amd
 
 ### Files of ours that touch upstream's
 
-| File | Expected conflict | Resolution |
-|---|---|---|
-| `.cargo/config.toml` | Upstream owns this file (its `[env]` table); we only append an `[alias]` table at its end. A conflict comes if upstream edits the end of the file or adds its own `[alias]`. | Keep upstream's lines and our `xtask` alias; merge two `[alias]` tables into one. |
-| `AGENTS.md`, `CONTRIBUTING.md` | Only if upstream adds files with these names. | Keep ours. Move upstream's text to a section or to `docs/fork/upstream-<name>.md`. |
-| `Cargo.lock` | Only once our own crates (`crates/porto-*`) join the workspace (`porto-fgpace`, `porto-e21probe`, `porto-v16`). | Take upstream's file, then `cargo check --workspace` (without `--locked`) to re-add our packages, and commit the result. |
-| `crates/larp-gpu/src/lib.rs` | One line, the `pub mod v21b;` module declaration (V21b, `LARP_V21B_COMPARE`). | Keep upstream's list; re-apply the `// porto: V21b` module line. |
-| `crates/larp-gpu/src/hostmem.rs`, `crates/larp-gpu/src/lib.rs` | V20's `second()` gate (`DEBUG || v20::on()`), the `debug!`→`format!` + INFO emit in `line()`, and the `pub mod v20;` declaration. | Keep upstream; re-apply the `// porto: V20` lines and the module line. |
-| Any upstream file with a hook into our code | The lines around the hook (`crates/larp-hle/Cargo.toml`, `crates/larp-hle/src/modules/dstorage.rs`, `crates/larp-hle/src/modules/dstorage/store.rs`, `crates/larp-gpu/src/host.rs`, `crates/larp-gpu/src/capture.rs`, `crates/larp-gpu/src/draw.rs`, `crates/larp-gpu/src/texevents.rs`, `crates/larp-gpu/src/mips.rs` — all marked `// porto:`). | Keep upstream's code; re-apply the hook call. |
-| `apps/larp/src/run.rs`, `crates/larp-hle/src/modules/mod.rs`, `crates/larp-hle/src/modules/xmem.rs` (`LARP_LOW_ROOM_MB`) | The lines around the `// porto: low room` lines: the `hold()` call after `wait_for_previous()`, the module declaration, and in `XMemVirtualAlloc` the `VirtualAlloc2` call made a `place` closure with `recover` after it. | Keep upstream's code; re-apply each `// porto: low room` line (`git grep "porto: low room"`). |
-| `crates/larp-gpu/Cargo.toml` | The `porto-fgpace` (V22), `porto-e21probe` (E21), and `porto-v16` (V16) path dependencies, each under a `# porto:` comment. | Keep upstream's file; re-add the dependency lines. |
-| `crates/larp-pipeline/Cargo.toml` | One `porto-e21probe` path dependency, under a `# porto:` comment (E21). | Keep upstream's file; re-add the dependency line. |
-| `crates/larp-pipeline/src/cache.rs` | E21's two `// porto:` lines in `Cache::get_or_convert`: after `let found = path.is_file();` and after `published?;`. | Keep upstream's code; re-apply the two calls (`porto_e21probe::cache_lookup`, `cache_written`). |
-| `crates/larp-gpu/src/pipeline/make.rs` | E21's `// porto:` lines: the make's scope at the top of `Pending::make` (after its first `return`), one in `wait_for` after `let waited`, one in `make_here` before `p.make()`, one where the menu's `HOLD` is set false, one in `ready()`'s `LARP_OPT_ASYNC_WORLD_PSOS` branch. | Keep upstream's code; re-apply the lines (they call `porto_e21probe`). If upstream moves these functions (the v1.1.7 sync touches this file), put each call at the same event. |
-| `crates/larp-gpu/src/pipeline/blobs.rs` | E21's `// porto:` lines: after `COUNTS.read.add` in `read`, after `COUNTS.with_blob[..].add` and `COUNTS.without[..].add` in `pipeline`, first line of `queue`. | As above. |
-| `crates/larp-gpu/src/pipeline.rs` | E21's `// porto:` line in `timed()` after `TRANSLATION_NS`. | As above. |
-| `crates/larp-gpu/src/dlssfg.rs` | V22's `// porto:` lines: one in `present()` after the interval's update, one block before the first generated frame is shown, one in `Presenting::show()` after the present, two in `pacer()`'s timed wait. | Keep upstream's code; re-apply the `// porto:` lines (they call `porto_fgpace`). |
+**Read the folder [`porto-lines/`](porto-lines/) at every sync.** It has one file per task or PR (`porto-lines/<ID>.md`, for example `V22.md`, or `fix-<topic>.md` for a fix outside the task list): each lists the upstream files that task touches with `// porto:` lines, what those lines are for, the conflict to expect and how to resolve it. There is no shared table, so two open PRs never conflict on it.
+
+- The PR that first touches an upstream file adds its task's file, or a row to it; the PR that removes the lines removes the row, and the file when it is empty.
+- `git grep -n "porto:"` lists every marked line; each one should belong to a file in `porto-lines/`. A mismatch is fixed in the sync PR.
+- **The general rule, for any upstream file with a hook into our code:** keep upstream's code, then re-apply the `// porto:` lines.
+- **`Cargo.lock`:** our crates (`crates/porto-*`) are in the workspace, so a conflict there is expected in most releases. Take upstream's file, then `cargo check --workspace` (without `--locked`) to re-add our packages, and commit the result.
+
+The file:
+
+```md
+# <ID>: <what>
+
+- **Task:** <ID> (moesuito-dev/porto#<n>)
+- **PR:** #<n>
+- **Switch:** `LARP_<ID>_<NAME>`
+
+| Upstream file | Our lines | Expected conflict | Resolution |
+|---|---|---|---|
+| `crates/...` | What each `// porto:` line does and where it sits. | The lines around it. | Keep upstream's code; re-apply the `// porto:` lines. |
+```
 
 `xtask/`, `docs/fork/` and `.githooks/` are ours alone and never conflict.
-
-`Cargo.lock` changes in most releases (from `v1.1.5-amd` to `v1.1.6-amd`, one line); while we add no crate of our own, it merges cleanly.
 
 ## Sync log
 

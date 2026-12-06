@@ -2,16 +2,23 @@
 
 Every behaviour change of ours is behind one of these environment switches, off by default ([`AGENTS.md`](../../AGENTS.md), rule 8). larp's own switches are in [`docs/environment-variables.md`](../environment-variables.md); ours stay here so upstream syncs do not conflict.
 
+**The registry is the folder [`switches/`](switches/): one file per switch, `switches/<SWITCH_NAME>.md`.** There is no shared table, so two open PRs never conflict on the registry.
+
 **Expiry:** 14 days after the harness task M26 merges. A switch with no A/B (Series X, no frame generation) by then is removed, with its code. Until M26 merges, write "M26 + 14 days".
 
-The PR that adds a switch adds its row; the PR that turns it on by default or removes it updates the row.
+- The PR that adds a switch adds its file. The PR that turns it on by default updates the file; the PR that removes the switch deletes it.
+- Until the PR has a number, write "(this PR)" and fix it in a later commit of the same PR, or leave it for the next PR that touches the file.
 
-| Switch | Default | Task | Owner | PR | Expires | Notes |
-|---|---|---|---|---|---|---|
-| `LARP_E21_PROBE` | off (`1` turns it on) | E21 (moesuito-dev/porto#608) | wagney, moesuito | (this PR) | M26 + 14 days | Counters only: a line per host pipeline made after the title's hold at its menu (who made it: a drawing thread or a worker; its time translating, in the driver with a blob or compiling, reading the blob; the translation cache's found/missed/written), a line per translation outside a make and per draw that waited for a worker, the draws skipped for a pipeline being made under `LARP_OPT_ASYNC_WORLD_PSOS`, the boot's counts, and every 5 s the counts. Changes nothing larp does; no file written. Code in `crates/porto-e21probe`. A probe run is never a performance run, so it has no A/B of its own: it is removed with the E21 study, or kept for M26's warm check. |
-| `LARP_LOW_ROOM_MB` | unset (nothing held) | bug fix, outside the task list (the AMD boot stop) | @LightzzN0C0DE | #3 | M26 + 14 days | A size in MiB (1024 is what the AMD box needed): the largest run under 4 GiB up to it is reserved before the host device, and given to a 32-bit `XMemVirtualAlloc` that does not fit, then what is left is held again (`crates/larp-hle/src/modules/low_room.rs`). For hosts that stop at boot with an `int3` at `+0x19f4f58` once AMD's `DxcCache` has grown to about 2 GiB. Unset or `0`: nothing is held and a failed 32-bit request is only logged (with the largest free run), so there is nothing to give back. A bug fix, not a gain: no A/B applies; at the expiry it is turned on by default only if the rule for fixes is met, else kept off or removed. |
-| `LARP_V16_STATS` | `off` (`0`) | V16 | `@Xurimga` | #7 | M26 + 14 days | Part 1 measurement: DirectStorage CPU ms/frame (zlib vs BCPack, read, store), store hit rate, boot-to-world load time, and pre-arrival texture draw binds / unlanded mip views. |
-| `LARP_V19_ONE_BUILD` | unset (off) | V19 (moesuito-dev/porto#612) | @lucassoarescode | (this PR) | M26 + 14 days | One build for NVIDIA and AMD: with it on, the differences between upstream's two builds that are not chosen at start-up today (the translator's loop-exit and join-edge defaults, the integer-view mark in the table of strides, the host view heap's size and so the replacement set) follow the adapter's vendor, read once where larp already reads it (`host.rs`, `set_host_amd`). Off: this fork's `main`, upstream's AMD build, unchanged. Plan and the table of differences: [`v19-plan.md`](v19-plan.md). No code yet (this PR is the plan). |
-| `LARP_V21B_COMPARE` | unset (off) | V21b (moesuito-dev/porto#620) | @julianu37 | (this PR) | M26 + 14 days | Image comparator: a pass at each site (V5's compute dispatch, V6's graphics draw) is run twice by larp's path and the two outputs compared byte for byte, with the deliberate-error controls (output, texel, constant). Counters and a `v21b compare` line (our own shape; teaching `compare_acceptance.py` to read it is a follow-up). Does not arm until the sites' RVAs are known (`crates/larp-gpu/src/v21b.rs`, `V5_SITE`/`V6_SITE` are `None`). |
-| `LARP_V22_FG_PACING` | off (`1` turns it on) | V22 (moesuito-dev/porto#629) | orchestrator | (this PR) | M26 + 14 days | Frame generation pacing: the first generated frame is shown by larp's pacer a step after the last rendered one (held a quarter step at most), not at the title's present; the interval is the mean of the last nine arrivals without hitches; the pacer spins the last 2 ms. Code in `crates/porto-fgpace`. Its A/B is with frame generation on (FG is the subject): PresentMon's time between displayed frames, Series X 4K / 0.5. |
-| `LARP_V20_STATS` | unset (off) | V20 (moesuito-dev/porto#613) | @julianu37 | (this PR) | M26 + 14 days | Memory probe: lets `hostmem::second`'s per-pool line print on a measured run **without** needing `DEBUG` in the log level (a release build caps the subscriber at INFO, so the switch prints the line at INFO instead of building a `debug!` that is dropped). The per-pool figures are `hostmem`'s and the class split (cache, placeable, the title's streaming, required — as `cardmem::line` names them) is `cardmem`'s — this switch only opens the gate (`crates/larp-gpu/src/v20.rs`), it counts nothing. Reuses `LARP_V16_STATS`'s texture figures where they overlap. |
+## The file
+
+```md
+# `LARP_<ID>_<NAME>`
+
+- **Default:** unset (off)
+- **Task:** <ID> (moesuito-dev/porto#<n>), or "bug fix, outside the task list (<what>)"
+- **Owner:** @<github-login>
+- **PR:** #<n>
+- **Expires:** M26 + 14 days
+
+What it does, where its code is, and how its A/B is taken.
+```
