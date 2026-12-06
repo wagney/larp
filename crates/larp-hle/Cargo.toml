@@ -19,6 +19,8 @@ zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
+# porto: V16 texture and streaming stats
+porto-v16 = { path = "../porto-v16" }
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

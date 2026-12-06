@@ -1,0 +1,16 @@
+# porto-v16 is a wired porto- crate (larp-gpu and larp-hle depend on it); it is not one
+# of V21a's eleven unwired crates, and the boundary test's explicit list does not include it.
+[package]
+name = "porto-v16"
+description = "V16 textures and streaming measurement telemetry behind LARP_V16_STATS."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+
+[lints]
+workspace = true

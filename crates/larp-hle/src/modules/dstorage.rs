@@ -462,6 +462,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        porto_v16::init(); // porto:
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -477,6 +478,7 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    porto_v16::init(); // porto:
     store::open(dir);
 }
 
@@ -514,6 +516,19 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // porto: V16 request kind breakdown (failed vs plain/zlib/bcpack/zlib+bcpack)
+        if porto_v16::enabled() {
+            let kind = match &result {
+                Err(_) => porto_v16::RequestKind::Failed,
+                Ok(_) => match (job.request.options & ZLIB != 0, job.request.options & BCPACK != 0) {
+                    (false, false) => porto_v16::RequestKind::Plain,
+                    (true, false) => porto_v16::RequestKind::ZlibOnly,
+                    (false, true) => porto_v16::RequestKind::BcpackOnly,
+                    (true, true) => porto_v16::RequestKind::ZlibBcpack,
+                },
+            };
+            porto_v16::record_request(kind, u64::from(job.request.destination_size));
+        }
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -969,7 +984,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| {
+        stats::timed(Phase::Store, || {
+            porto_v16::time(porto_v16::DstoragePhase::Store, || w.get()) // porto:
+        })
+    });
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -994,7 +1013,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                kept = stats::timed(Phase::Store, || {
+                    porto_v16::time(porto_v16::DstoragePhase::Store, || wanted.keep(&out[..n])) // porto:
+                });
             }
             Ok(n)
         })
@@ -1041,7 +1062,9 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || {
+            porto_v16::time(porto_v16::DstoragePhase::Unpack, || bcpack::decode(bc, source, out, tables)) // porto:
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1053,7 +1076,9 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || {
+        porto_v16::time(porto_v16::DstoragePhase::Inflate, || inflate_into(source, out)) // porto:
+    })
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1141,7 +1166,9 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
+    stats::timed(Phase::Read, || {
+        porto_v16::time(porto_v16::DstoragePhase::Read, || read_from(request, out)) // porto:
+    })
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {

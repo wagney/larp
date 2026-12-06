@@ -13728,6 +13728,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            porto_v16::report_window(frames, draws); // porto:
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

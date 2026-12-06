@@ -1611,6 +1611,26 @@ pub(crate) fn picked(view: &View) {
     }
 }
 
+/// V16 (`LARP_V16_STATS`): counts stage binds of a registry texture and whether
+/// a copy is queued and not yet drained (before first arrival vs refill).
+// porto: V16 pre-arrival texture draw probe
+pub(crate) fn v16_picked(view: &View) {
+    let View::Placed(false, resource, desc) = view else { return };
+    if resource[0] == BUFFER {
+        return;
+    }
+    let key = crate::resource::placed_desc_key(resource);
+    let Some((ready, queued)) = with_registry(|r| {
+        r.entries
+            .get(&address(desc))
+            .filter(|e| e.key == key)
+            .map(|e| (e.hosted.ready(), e.hosted.queued.load(Relaxed)))
+    }) else {
+        return;
+    };
+    porto_v16::record_texture_pick(ready, queued > 0);
+}
+
 #[cfg(feature = "diagnostics")]
 fn waits_report(frames: f64) {
     let w = WAITS.each_ref().map(|k| k.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames));

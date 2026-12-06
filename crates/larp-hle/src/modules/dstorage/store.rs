@@ -288,6 +288,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     }
     ENTRIES.store(map.len() as u64, Relaxed);
     DATA_END.store(data_end, Relaxed);
+    porto_v16::update_store_size(map.len() as u64, data_end); // porto:
     tracing::info!(
         dir = %dir.display(),
         entries = map.len(),
@@ -374,6 +375,8 @@ fn write(store: &Store, mut files: Files) {
         STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
         ENTRIES.store(entries as u64, Relaxed);
         DATA_END.store(files.data_end, Relaxed);
+        porto_v16::record_store(porto_v16::StoreEvent::Stored(u64::from(loc.len))); // porto:
+        porto_v16::update_store_size(entries as u64, files.data_end); // porto:
     }
 }
 
@@ -448,10 +451,12 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     }
     if request.options & MEMORY_SOURCE != 0 {
         MEMORY.fetch_add(1, Relaxed);
+        porto_v16::record_store(porto_v16::StoreEvent::BypassMemory); // porto:
         return None;
     }
     let Some(file) = file else {
         UNKNOWN_FILE.fetch_add(1, Relaxed);
+        porto_v16::record_store(porto_v16::StoreEvent::BypassUnknownFile); // porto:
         return None;
     };
     Some(Wanted {
@@ -494,26 +499,31 @@ impl Wanted<'_> {
     pub(crate) fn get(&self) -> Option<Stored> {
         if STATE.load(Relaxed) != READY {
             UNREADY.fetch_add(1, Relaxed);
+            porto_v16::record_store(porto_v16::StoreEvent::BypassUnready); // porto:
             return None;
         }
         let store = STORE.get()?;
         let hash = self.key.hash();
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&hash).copied() else {
             MISSES.fetch_add(1, Relaxed);
+            porto_v16::record_store(porto_v16::StoreEvent::Miss); // porto:
             return None;
         };
         match self.read(store, loc) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                porto_v16::record_store(porto_v16::StoreEvent::Hit(u64::from(loc.len))); // porto:
                 Some(stored)
             }
             Err(Unread::NoReader) => {
                 UNREADY.fetch_add(1, Relaxed);
+                porto_v16::record_store(porto_v16::StoreEvent::BypassUnready); // porto:
                 None
             }
             Err(Unread::Bad) => {
                 BAD.fetch_add(1, Relaxed);
+                porto_v16::record_store(porto_v16::StoreEvent::Miss); // porto:
                 let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
                 if index.get(&hash) == Some(&loc) {
                     index.remove(&hash);

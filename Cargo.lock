@@ -267,6 +267,7 @@ dependencies = [
  "larp-tracy",
  "porto-e21probe",
  "porto-fgpace",
+ "porto-v16",
  "tracing",
  "windows",
  "windows-sys",
@@ -286,6 +287,7 @@ dependencies = [
  "larp-pe",
  "larp-tracy",
  "opus-pure",
+ "porto-v16",
  "tracing",
  "windows-sys",
  "zlib-rs",
@@ -444,6 +446,13 @@ dependencies = [
 
 [[package]]
 name = "porto-fgpace"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "porto-v16"
 version = "0.1.0"
 dependencies = [
  "tracing",

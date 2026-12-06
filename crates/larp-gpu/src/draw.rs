@@ -8233,6 +8233,7 @@ fn readable(
     let _timed = drawstat::span(drawstat::READABLE, drawstat::READABLE_T);
     #[cfg(feature = "diagnostics")]
     crate::texevents::picked(view);
+    if porto_v16::enabled() { crate::texevents::v16_picked(view); } // porto:
     #[cfg(feature = "diagnostics")]
     if let View::Shader(resource, _) = view
         && crate::descriptor::host::is_texture_view(view)

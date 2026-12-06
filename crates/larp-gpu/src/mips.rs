@@ -898,6 +898,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
                 && first < shown
                 && r.changes.iter().any(|c| c.first <= first)
             {
+                porto_v16::record_mip_view_unlanded(); // porto:
                 premise(UNLANDED, || {
                     format!("a view of handle {handle:#x} from level {first}, whose reads have not all landed (shown from {shown})")
                 });
