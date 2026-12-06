@@ -14,13 +14,15 @@
 //! without a device; the wiring that captures the two outputs through
 //! `passrec` is the part the machine-A smoke exercises. The `report()` line
 //! is **our own** `v21b compare` shape (`issued`/`compared`/`same`/
-//! `differing`/`failed`/`controls`/`caught`/`frames`), not yet a line
-//! `tools/measure/compare_acceptance.py` reads: that reader keys on V5's
-//! `exact same-list … native=` summary and V6's `v6 Compare: … issued …`
-//! regex, which track fields (`native_refused`, `untouched_texels`) this
-//! module does not have. Teaching the reader this line, or reshaping ours to
-//! one of the two, is a follow-up when the wiring lands and there is a real
-//! run to parse.
+//! `differing`/`failed`/`controls`/`caught`/`frames`), with the controls also
+//! broken out per kind (`output a/b, texel c/d, constant e/f`, caught over
+//! issued) because V6's rule is "each control caught" and a bare total cannot
+//! say which one failed. It is not yet a line `tools/measure/compare_acceptance.py`
+//! reads: that reader keys on V5's `exact same-list … native=` summary and
+//! V6's `v6 Compare: … issued …` regex, which track fields (`native_refused`,
+//! `untouched_texels`) this module does not have. Teaching the reader this
+//! line, or reshaping ours to one of the two, is a follow-up when the wiring
+//! lands and there is a real run to parse.
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
@@ -94,6 +96,26 @@ pub enum Control {
     WrongConstant,
 }
 
+impl Control {
+    /// The control's word in the log.
+    fn word(self) -> &'static str {
+        match self {
+            Control::WrongOutput => "output",
+            Control::WrongTexel => "texel",
+            Control::WrongConstant => "constant",
+        }
+    }
+
+    /// This control's slot in a per-control counter array.
+    fn index(self) -> usize {
+        match self {
+            Control::WrongOutput => 0,
+            Control::WrongTexel => 1,
+            Control::WrongConstant => 2,
+        }
+    }
+}
+
 /// The verdict of one comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compared {
@@ -139,7 +161,6 @@ pub fn control_caught(outcome: Compared) -> bool {
 
 /// This site's counters, as atomics so `counted` takes no lock on the frame
 /// path (switch on only).
-#[derive(Default)]
 struct Counters {
     /// Every comparison attempted, including a failed capture (an attempt with
     /// no bytes). [`report`] prints `compared = issued - failed`, so a failure
@@ -152,9 +173,13 @@ struct Counters {
     same: AtomicU64,
     /// Comparisons that ended `Mismatch` or `Length`.
     differing: AtomicU64,
-    /// Deliberate-error controls issued, and how many were caught.
-    controls: AtomicU64,
-    controls_caught: AtomicU64,
+    /// Deliberate-error controls, one slot per `Control` (`Control::index`):
+    /// how many were issued and how many were caught, so the acceptance line
+    /// can report each kind rather than one sum. V6's rule is "each control
+    /// caught": a sum would let a run that caught one of the three read like
+    /// one that caught all three.
+    controls: [AtomicU64; 3],
+    controls_caught: [AtomicU64; 3],
 }
 
 /// One set of counters per site (`Site::index`), so a V6 result never prints
@@ -168,8 +193,8 @@ impl Counters {
             failed: AtomicU64::new(0),
             same: AtomicU64::new(0),
             differing: AtomicU64::new(0),
-            controls: AtomicU64::new(0),
-            controls_caught: AtomicU64::new(0),
+            controls: [const { AtomicU64::new(0) }; 3],
+            controls_caught: [const { AtomicU64::new(0) }; 3],
         }
     }
 }
@@ -222,21 +247,36 @@ fn count_on(site: Site, left: Option<&[u8]>, right: Option<&[u8]>) -> Option<Com
     Some(outcome)
 }
 
-/// Records one deliberate-error control at `site`: `corrupted` is the
-/// comparison of the control's pair (one field changed). A control passes only
-/// when `corrupted` differs, so a comparator that always says `Same` fails it.
-pub fn counted_control(site: Site, corrupted: Compared) -> bool {
+/// Records one deliberate-error control at `site`: `control` says what was
+/// corrupted, so a log line or a counter names which one failed. A control
+/// passes only when `corrupted` differs, so a comparator that always says
+/// `Same` fails it.
+///
+/// It takes the [`Control`] it is for because V6's acceptance rule is "each
+/// control caught", not "some control caught": without the word the counter
+/// cannot tell `wrong output` from `wrong texel` from `wrong constant`, and a
+/// run that caught one of the three would read the same as one that caught
+/// all three.
+pub fn counted_control(site: Site, control: Control, corrupted: Compared) -> bool {
     if !on() {
         return false;
     }
+    count_control_on(site, control, corrupted)
+}
+
+/// The counting itself, without the switch check, so a test can drive it with
+/// the switch off (the env is a `OnceLock`, not settable in a test).
+fn count_control_on(site: Site, control: Control, corrupted: Compared) -> bool {
     let c = &COUNTERS[site.index()];
-    c.controls.fetch_add(1, Relaxed);
+    let i = control.index();
+    c.controls[i].fetch_add(1, Relaxed);
     let caught = control_caught(corrupted);
     if caught {
-        c.controls_caught.fetch_add(1, Relaxed);
+        c.controls_caught[i].fetch_add(1, Relaxed);
     } else {
         tracing::warn!(
             site = site.word(),
+            control = control.word(),
             "v21b compare: a deliberate-error control was not caught (the comparator read a corrupted output as same)"
         );
     }
@@ -253,16 +293,36 @@ pub fn end_frame() {
 /// Zeroes one site's counters, so the next report is "since the last reset".
 pub fn reset(site: Site) {
     let c = &COUNTERS[site.index()];
-    for a in [
-        &c.issued,
-        &c.failed,
-        &c.same,
-        &c.differing,
-        &c.controls,
-        &c.controls_caught,
-    ] {
+    for a in [&c.issued, &c.failed, &c.same, &c.differing] {
         a.store(0, Relaxed);
     }
+    for a in c.controls.iter().chain(c.controls_caught.iter()) {
+        a.store(0, Relaxed);
+    }
+}
+
+/// Each site's controls, caught/issued per kind, for the report line.
+///
+/// V6's rule is "each control caught", so the line names each kind separately:
+/// a bare total ("caught 2") cannot say *which* of the three failed, which is
+/// the one thing a person reading the log needs.
+fn control_summary(site: Site) -> String {
+    let c = &COUNTERS[site.index()];
+    [
+        Control::WrongOutput,
+        Control::WrongTexel,
+        Control::WrongConstant,
+    ]
+    .map(|control| {
+        let i = control.index();
+        format!(
+            "{} {}/{}",
+            control.word(),
+            c.controls_caught[i].load(Relaxed),
+            c.controls[i].load(Relaxed)
+        )
+    })
+    .join(", ")
 }
 
 /// The acceptance line (our own `v21b compare` shape) for one site, when its
@@ -273,14 +333,15 @@ pub fn report(site: Site) {
     }
     let frames = FRAMES.load(Relaxed);
     let c = &COUNTERS[site.index()];
-    let (issued, failed, same, differing, controls, caught) = (
+    let (issued, failed, same, differing) = (
         c.issued.load(Relaxed),
         c.failed.load(Relaxed),
         c.same.load(Relaxed),
         c.differing.load(Relaxed),
-        c.controls.load(Relaxed),
-        c.controls_caught.load(Relaxed),
     );
+    let controls: u64 = c.controls.iter().map(|a| a.load(Relaxed)).sum();
+    let caught: u64 = c.controls_caught.iter().map(|a| a.load(Relaxed)).sum();
+    let each = control_summary(site);
     // `compared` is the pairs actually compared (both runs produced bytes), the
     // number the floor N and the "differing = 0" rule are checked against; a
     // failed capture is `issued` minus `compared`, so a run where every capture
@@ -296,7 +357,7 @@ pub fn report(site: Site) {
         controls,
         controls_caught = caught,
         frames,
-        "v21b compare: {} compare: issued {}, compared {}, same {}, differing {}, failed {}; controls {}, caught {}; over {} frames",
+        "v21b compare: {} compare: issued {}, compared {}, same {}, differing {}, failed {}; controls {}, caught {} ({}); over {} frames",
         site.word(),
         issued,
         compared,
@@ -305,6 +366,7 @@ pub fn report(site: Site) {
         failed,
         controls,
         caught,
+        each,
         frames,
     );
 }
@@ -385,7 +447,89 @@ mod tests {
             }));
             // A corrupted output that read as same was not caught: the control fails.
             assert!(!control_caught(Compared::Same));
+            // A corrupted pair that came back a different length is a
+            // difference too: it must never count as `Same`, or a control that
+            // resized its output would pass unseen.
+            assert!(control_caught(Compared::Length { left: 3, right: 4 }));
         }
+    }
+
+    #[test]
+    fn the_report_line_names_each_control() {
+        // The line is only useful if a reader can see *which* control failed:
+        // `each_control_is_counted_in_its_own_slot` proves the slots, this
+        // proves the text the operator actually reads renders them.
+        let _g = counter_lock();
+        reset(Site::V5);
+        let diff = Compared::Mismatch {
+            at: 0,
+            left: 0,
+            right: 1,
+        };
+        count_control_on(Site::V5, Control::WrongOutput, diff);
+        count_control_on(Site::V5, Control::WrongTexel, Compared::Same);
+        count_control_on(Site::V5, Control::WrongConstant, diff);
+        assert_eq!(
+            control_summary(Site::V5),
+            "output 1/1, texel 0/1, constant 1/1"
+        );
+        reset(Site::V5);
+    }
+
+    #[test]
+    fn each_control_is_counted_in_its_own_slot() {
+        // V6's rule is "each deliberate-error control caught", so catching one
+        // of the three must not read like catching all three. This fails if
+        // `count_control_on` stops using `control.index()`.
+        let _g = counter_lock();
+        reset(Site::V5);
+        let diff = Compared::Mismatch {
+            at: 0,
+            left: 0,
+            right: 1,
+        };
+        assert!(count_control_on(Site::V5, Control::WrongOutput, diff));
+        assert!(!count_control_on(
+            Site::V5,
+            Control::WrongTexel,
+            Compared::Same
+        ));
+        assert!(count_control_on(Site::V5, Control::WrongConstant, diff));
+        let c = &COUNTERS[Site::V5.index()];
+        let issued: Vec<u64> = c.controls.iter().map(|a| a.load(Relaxed)).collect();
+        let caught: Vec<u64> = c.controls_caught.iter().map(|a| a.load(Relaxed)).collect();
+        assert_eq!(issued, vec![1, 1, 1], "one issued per kind");
+        assert_eq!(caught, vec![1, 0, 1], "texel was the one not caught");
+        // The other half of the change: reset must zero all six slots. Without
+        // this a `reset` that drops the trailing slots (say `.take(1)` on the
+        // chain) passes every test, and the next window's line carries stale
+        // texel and constant counts.
+        reset(Site::V5);
+        let c = &COUNTERS[Site::V5.index()];
+        let after: Vec<u64> = c
+            .controls
+            .iter()
+            .chain(c.controls_caught.iter())
+            .map(|a| a.load(Relaxed))
+            .collect();
+        assert_eq!(after, vec![0; 6], "reset zeroes every control slot");
+        // And the per-site split: a V5 count must leave V6's slots alone.
+        let v6 = &COUNTERS[Site::V6.index()];
+        let v6_before: Vec<u64> = v6
+            .controls
+            .iter()
+            .chain(v6.controls_caught.iter())
+            .map(|a| a.load(Relaxed))
+            .collect();
+        count_control_on(Site::V5, Control::WrongOutput, diff);
+        let v6_after: Vec<u64> = v6
+            .controls
+            .iter()
+            .chain(v6.controls_caught.iter())
+            .map(|a| a.load(Relaxed))
+            .collect();
+        assert_eq!(v6_before, v6_after, "a V5 count never moves V6's slots");
+        reset(Site::V5);
     }
 
     #[test]
@@ -411,8 +555,8 @@ mod tests {
             c.failed.load(Relaxed),
             c.same.load(Relaxed),
             c.differing.load(Relaxed),
-            c.controls.load(Relaxed),
-            c.controls_caught.load(Relaxed),
+            c.controls.iter().map(|a| a.load(Relaxed)).sum(),
+            c.controls_caught.iter().map(|a| a.load(Relaxed)).sum(),
         )
     }
 
