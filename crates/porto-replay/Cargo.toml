@@ -1,0 +1,15 @@
+[package]
+name = "porto-replay"
+description = "Frames to test the native engine with, without the game."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+porto-recorder = { path = "../porto-recorder" }
+porto-types = { path = "../porto-types" }
+
+[lints]
+workspace = true

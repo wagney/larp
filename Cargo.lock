@@ -438,10 +438,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "porto-descriptors"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
 name = "porto-e21probe"
 version = "0.1.0"
 dependencies = [
  "tracing",
+]
+
+[[package]]
+name = "porto-engine"
+version = "0.1.0"
+dependencies = [
+ "porto-descriptors",
+ "porto-hooks",
+ "porto-hybrid",
+ "porto-memory",
+ "porto-model",
+ "porto-recorder",
+ "porto-replay",
+ "porto-resources",
+ "porto-sync",
+ "porto-types",
 ]
 
 [[package]]
@@ -450,6 +473,67 @@ version = "0.1.0"
 dependencies = [
  "tracing",
 ]
+
+[[package]]
+name = "porto-hooks"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
+name = "porto-hybrid"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
+name = "porto-memory"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
+name = "porto-model"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
+name = "porto-recorder"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
+name = "porto-replay"
+version = "0.1.0"
+dependencies = [
+ "porto-recorder",
+ "porto-types",
+]
+
+[[package]]
+name = "porto-resources"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
+name = "porto-sync"
+version = "0.1.0"
+dependencies = [
+ "porto-types",
+]
+
+[[package]]
+name = "porto-types"
+version = "0.1.0"
 
 [[package]]
 name = "porto-v16"

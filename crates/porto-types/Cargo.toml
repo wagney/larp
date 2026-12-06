@@ -1,0 +1,11 @@
+[package]
+name = "porto-types"
+description = "The types that the crates of the native engine share."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

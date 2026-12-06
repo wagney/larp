@@ -1,0 +1,23 @@
+[package]
+name = "porto-engine"
+description = "The native engine's pieces, joined."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+porto-descriptors = { path = "../porto-descriptors" }
+porto-hooks = { path = "../porto-hooks" }
+porto-hybrid = { path = "../porto-hybrid" }
+porto-memory = { path = "../porto-memory" }
+porto-model = { path = "../porto-model" }
+porto-recorder = { path = "../porto-recorder" }
+porto-replay = { path = "../porto-replay" }
+porto-resources = { path = "../porto-resources" }
+porto-sync = { path = "../porto-sync" }
+porto-types = { path = "../porto-types" }
+
+[lints]
+workspace = true
