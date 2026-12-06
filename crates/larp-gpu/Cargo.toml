@@ -19,6 +19,8 @@ larp-pipeline.workspace = true
 larp-shader.workspace = true
 # porto: V22's frame generation pacing (LARP_V22_FG_PACING), moesuito-dev/porto#629.
 porto-fgpace = { path = "../porto-fgpace" }
+# porto: E21's counters-only probe (LARP_E21_PROBE), moesuito-dev/porto#608.
+porto-e21probe = { path = "../porto-e21probe" }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",

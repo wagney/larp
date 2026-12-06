@@ -125,6 +125,8 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+pub mod v21b; // porto: V21b's image comparator (LARP_V21B_COMPARE), moesuito-dev/porto#620.
+pub mod v20; // porto: V20's memory probe (LARP_V20_STATS), moesuito-dev/porto#613.
 mod vmcalls;
 mod watch;
 pub mod wcheap;

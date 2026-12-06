@@ -50,6 +50,7 @@ impl Cache {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
         let found = path.is_file();
+        porto_e21probe::cache_lookup(found); // porto: E21's probe (LARP_E21_PROBE)
         drop(looking);
         if found {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
@@ -74,6 +75,7 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
         }
         published?;
+        porto_e21probe::cache_written(); // porto: E21's probe (LARP_E21_PROBE)
         Ok(path)
     }
 }

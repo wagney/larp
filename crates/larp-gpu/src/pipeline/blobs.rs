@@ -421,6 +421,7 @@ fn read(store: &Store, name: &str) -> Found {
         }
     };
     COUNTS.read.add(began.elapsed());
+    porto_e21probe::blob_read(began.elapsed()); // porto: E21's probe (LARP_E21_PROBE)
     found
 }
 
@@ -537,6 +538,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
+                    porto_e21probe::driver(true, created.elapsed()); // porto: E21's probe (LARP_E21_PROBE)
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -582,6 +584,7 @@ fn pipeline_in<T>(
         create(None)?
     };
     COUNTS.without[kind].add(created.elapsed());
+    porto_e21probe::driver(false, created.elapsed()); // porto: E21's probe (LARP_E21_PROBE)
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -636,6 +639,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     let Some(dir) = &store.entries else { return };
+    porto_e21probe::blob_queued(); // porto: E21's probe (LARP_E21_PROBE)
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),

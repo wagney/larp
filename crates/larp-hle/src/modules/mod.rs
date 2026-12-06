@@ -19,6 +19,7 @@ pub mod files;
 pub mod gameinput;
 pub mod kernel;
 pub mod lifecycle;
+pub mod low_room; // porto: room under 4 GiB for 32-bit requests (larp#3)
 pub mod media;
 pub mod net;
 pub mod placement;
