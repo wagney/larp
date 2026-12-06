@@ -237,6 +237,9 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // The V21c counting probe (`LARP_V21C_PROBE=1`), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::v21c_hook::install(image.base(), image.info().size_of_image as usize) }; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]

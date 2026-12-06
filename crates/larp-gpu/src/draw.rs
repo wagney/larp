@@ -4680,6 +4680,7 @@ impl State {
                 self.pipeline as This,
                 "a stage of the console's ray-tracing structure builder, which never runs".to_owned(),
             );
+            crate::v21c::note_builder_refusal(); // porto: V21c probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -4695,6 +4696,7 @@ impl State {
             }
             return;
         };
+        crate::v21c::at_dispatch(p); // porto: V21c probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;

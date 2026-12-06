@@ -2008,6 +2008,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        crate::v21c::note_adapter(adapter.as_ref()); // porto: V21c probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
         let is_amd = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
@@ -14234,6 +14235,7 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
+    crate::v21c::end_frame(); // porto: V21c probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;

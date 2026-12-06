@@ -131,6 +131,8 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+pub mod v21c; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
+pub mod v21c_reader; // porto: V21c's context reader (the stop rule's head), porto#616.
 #[cfg(feature = "diagnostics")]
 mod writers;
 

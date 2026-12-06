@@ -21,6 +21,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod v21c_hook; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
 mod ziplogs;
 
 use std::path::PathBuf;

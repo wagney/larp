@@ -57,6 +57,7 @@ pub use larp_gpu::reflex;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
+pub use larp_gpu::v21c; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;
 pub use larp_gpu::heapfeed;
