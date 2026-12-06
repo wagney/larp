@@ -70,3 +70,5 @@ cargo xtask policy                 # the asset policy over the working tree
 cargo xtask policy --staged        # over the index (what the hook runs)
 cargo xtask policy --commits origin/main..HEAD   # over every file version of a branch
 ```
+
+**What an NVIDIA machine runs, until the one build lands.** `main` is upstream's AMD line: it is not meant to run on an NVIDIA card today. An NVIDIA runner taking a task's rows builds upstream's NVIDIA line (`upstream-nvidia`) at the same version `main` is on, plus the PR's commits as a declared local patch (Porto's ADR 0044) — not `main`. The runner row says so: the base SHA, the patch commits, and "NVIDIA route". Its control arm is that same base without the patch, so control and test differ only by the PR. This goes away when the one build lands ([`docs/fork/v19-plan.md`](docs/fork/v19-plan.md)).
