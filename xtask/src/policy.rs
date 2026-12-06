@@ -13,6 +13,14 @@
 //!
 //! Upstream files that break a rule and have to stay are in [`EXCEPTIONS`],
 //! each with its reason.
+//!
+//! Over a commit range, upstream's own commits are left out: a commit that is
+//! an ancestor of an upstream release tag (`refs/tags/v*`) is upstream's
+//! history, which carries files this fork keeps out of its tree (upstream's
+//! `.github/CODEOWNERS`, since `v1.1.8`). Our commits are never ancestors of a
+//! release tag and stay checked, the merge of a release among them: what a
+//! merge brings into our tree is in its diff against its first parent
+//! ([`commits_to_check`]).
 
 use std::path::Path;
 use std::process::Command;
@@ -148,7 +156,8 @@ pub enum Scope {
     Tree,
     /// The index (the pre-commit hook).
     Staged,
-    /// Every file version a commit of the range adds or changes.
+    /// Every file version a commit of the range adds or changes, upstream's
+    /// own commits left out ([`commits_to_check`]).
     Commits(String),
 }
 
@@ -351,10 +360,14 @@ fn list(root: &Path, scope: &Scope) -> Result<Vec<Item>, String> {
                 .collect())
         }
         Scope::Commits(range) => {
-            let commits = String::from_utf8_lossy(&git_bytes(root, &["rev-list", range])?)
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
+            let (commits, upstream) = commits_to_check(root, range)?;
+            if upstream > 0 {
+                println!(
+                    "asset policy: {upstream} commit(s) of {range} are upstream's (ancestors of \
+                     a release tag, {RELEASE_TAGS}), not checked; {} of ours checked",
+                    commits.len()
+                );
+            }
             let mut seen = std::collections::HashSet::new();
             let mut items = Vec::new();
             for commit in commits {
@@ -388,6 +401,34 @@ fn list(root: &Path, scope: &Scope) -> Result<Vec<Item>, String> {
             Ok(items)
         }
     }
+}
+
+/// The tags of upstream's releases (`vX.Y.Z`, `vX.Y.Z-amd`), as `git
+/// rev-list --tags=` takes them. The fork holds no tag of its own: the sync
+/// pushes upstream's (`docs/fork/SYNC.md`, step 2).
+const RELEASE_TAGS: &str = "refs/tags/v*";
+
+/// The commits of `range` the policy checks, and how many it leaves out:
+/// those that are ancestors of an upstream release tag ([`RELEASE_TAGS`])
+/// are upstream's history, not ours. A sync merges a release, and that
+/// history carries every file version upstream ever had, files we keep out
+/// of our tree among them; what the merge brings into our tree is checked in
+/// the merge commit itself, which is ours.
+fn commits_to_check(root: &Path, range: &str) -> Result<(Vec<String>, usize), String> {
+    let lines = |out: Vec<u8>| {
+        String::from_utf8_lossy(&out)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let all = lines(git_bytes(root, &["rev-list", range])?);
+    let tags = format!("--tags={}", RELEASE_TAGS.trim_start_matches("refs/tags/"));
+    let ours = lines(git_bytes(
+        root,
+        &["rev-list", range, "--not", tags.as_str()],
+    )?);
+    let upstream = all.len() - ours.len();
+    Ok((ours, upstream))
 }
 
 /// All problems with one file. Pure, for testing.
@@ -565,7 +606,134 @@ fn listing_marks(content: &[u8]) -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXCEPTIONS, check, inspect, raw_changes, read_working_file};
+    use super::{
+        EXCEPTIONS, Scope, check, commits_to_check, inspect, list, raw_changes, read_working_file,
+    };
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// A throwaway git repository under the temp folder, removed on drop.
+    struct Repo(PathBuf);
+
+    impl Repo {
+        fn new(name: &str) -> Repo {
+            let dir =
+                std::env::temp_dir().join(format!("xtask-policy-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let repo = Repo(dir);
+            repo.git(&["init", "-q"]);
+            repo
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_WORK_TREE")
+                .args([
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .current_dir(&self.0)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
+
+        fn write(&self, path: &str, content: &[u8]) {
+            let file = self.0.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+            self.git(&["add", "--", path]);
+        }
+
+        /// Commits `path` with `content`; returns the commit's id.
+        fn commit(&self, path: &str, content: &[u8], message: &str) -> String {
+            self.write(path, content);
+            self.git(&["commit", "-q", "-m", message]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn upstream_release_history_is_left_out_and_our_commits_are_checked() {
+        let repo = Repo::new("release-history");
+        let base = repo.commit("README.md", b"base\n", "the fork's main");
+        let ours_branch = repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        // Upstream: a release whose history carries a file the policy
+        // refuses (a file with no extension), tagged as upstream tags.
+        repo.git(&["switch", "-q", "-c", "upstream"]);
+        let owners = repo.commit(".github/CODEOWNERS", b"* @owner\n", "upstream: owners");
+        let release = repo.commit("src/lib.rs", b"fn f() {}\n", "upstream: the release");
+        repo.git(&["tag", "v1.0.0-amd"]);
+        // Ours: the release merged with the refused file left out, then a
+        // commit of our own that the policy refuses.
+        repo.git(&["switch", "-q", &ours_branch]);
+        repo.git(&["merge", "-q", "--no-ff", "--no-commit", "upstream"]);
+        repo.git(&["rm", "-q", "--", ".github/CODEOWNERS"]);
+        repo.git(&["commit", "-q", "-m", "merge the release"]);
+        let merge = repo.git(&["rev-parse", "HEAD"]);
+        let binary = repo.commit("tools/a.exe", b"MZ\x90\x00", "ours: a binary");
+        let range = format!("{base}..HEAD");
+
+        let (checked, upstream) = commits_to_check(repo.path(), &range).unwrap();
+        assert_eq!(upstream, 2);
+        assert_eq!(checked, vec![binary.clone(), merge.clone()]);
+        assert!(!checked.contains(&owners) && !checked.contains(&release));
+
+        let items = list(repo.path(), &Scope::Commits(range.clone())).unwrap();
+        let paths: Vec<(&str, &str)> = items
+            .iter()
+            .map(|i| (i.path.as_str(), i.commit.as_deref().unwrap_or("")))
+            .collect();
+        // The release's file is checked as the merge brings it in; the
+        // refused file stays in upstream's history only.
+        assert!(paths.contains(&("src/lib.rs", merge.as_str())), "{paths:?}");
+        assert!(
+            paths.contains(&("tools/a.exe", binary.as_str())),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|(p, _)| *p == ".github/CODEOWNERS"),
+            "{paths:?}"
+        );
+
+        // The same file in a commit of ours is checked, and refused.
+        let ours = repo.commit(".github/CODEOWNERS", b"* @us\n", "ours: owners");
+        let items = list(repo.path(), &Scope::Commits(range)).unwrap();
+        let refused: Vec<_> = items
+            .iter()
+            .filter(|i| i.path == ".github/CODEOWNERS")
+            .map(|i| {
+                (
+                    i.commit.clone().unwrap(),
+                    check(&i.path, &i.read(repo.path()).unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].0, ours);
+        assert!(!refused[0].1.is_empty());
+    }
 
     #[test]
     fn an_unreadable_file_fails() {
