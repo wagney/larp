@@ -84,6 +84,7 @@ pub fn backend_streamline() -> bool {
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
+        if porto_fgpace::keeps_own_pacer(on || PREFERRED.load(Acquire)) { return false; } // porto: V22 keeps its pacer over Streamline (LARP_V22_FG_PACING)
         on || PREFERRED.load(Acquire)
     })
 }
