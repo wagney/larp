@@ -479,6 +479,7 @@ impl Scheduler {
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     porto_v16::init(); // porto:
+    porto_v16::zlib_cache::open(&dir); // porto:
     store::open(dir);
 }
 
@@ -984,6 +985,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
+    let zlib_wanted = (bc == 0 && porto_v16::zlib_cache::enabled()) // porto:
+        .then(|| {
+            porto_v16::zlib_cache::wanted(
+                options & MEMORY_SOURCE != 0,
+                file_id(request).map(store::FileId::parts),
+                request.offset,
+                request.source_size,
+                request.destination_size,
+                (options & (ZLIB | BCPACK)) as u32,
+            )
+        })
+        .flatten();
     let stored = wanted.as_ref().and_then(|w| {
         stats::timed(Phase::Store, || {
             porto_v16::time(porto_v16::DstoragePhase::Store, || w.get()) // porto:
@@ -1007,8 +1020,25 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
+    let zlib_stored = zlib_wanted.as_ref().and_then(|w| { // porto:
+        stats::timed(Phase::Store, || {
+            porto_v16::time(porto_v16::DstoragePhase::Store, || w.get())
+        })
+    });
+    if let Some(stored) = zlib_stored { // porto:
+        let bytes = stored.bytes();
+        let n = bytes.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Stored);
+    }
     let source = unpacked_source(request, bc)?;
     let mut kept = None;
+    let mut zlib_kept = None; // porto:
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
@@ -1017,10 +1047,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                     porto_v16::time(porto_v16::DstoragePhase::Store, || wanted.keep(&out[..n])) // porto:
                 });
             }
+            if let Some(wanted) = &zlib_wanted { // porto:
+                zlib_kept = stats::timed(Phase::Store, || {
+                    porto_v16::time(porto_v16::DstoragePhase::Store, || wanted.keep(&out[..n]))
+                });
+            }
             Ok(n)
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
+        wanted.put(kept);
+    }
+    if let (Some(wanted), Some(kept)) = (zlib_wanted, zlib_kept) { // porto:
         wanted.put(kept);
     }
     tracing::trace!(

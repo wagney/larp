@@ -400,6 +400,11 @@ impl FileId {
             time: meta.last_write_time(),
         })
     }
+
+    // porto: expose identity fields for V16 zlib decoded-result cache
+    pub(crate) fn parts(&self) -> (&str, u64, u64, u64) {
+        (&self.path, self.path_hash, self.size, self.time)
+    }
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

@@ -2,7 +2,7 @@
 # of V21a's eleven unwired crates, and the boundary test's explicit list does not include it.
 [package]
 name = "porto-v16"
-description = "V16 textures and streaming measurement telemetry behind LARP_V16_STATS."
+description = "V16 textures and streaming measurement telemetry and zlib decoded-result cache."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3.workspace = true
 tracing.workspace = true
+zlib-rs.workspace = true
 
 [lints]
 workspace = true

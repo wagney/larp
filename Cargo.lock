@@ -547,7 +547,9 @@ version = "0.1.0"
 name = "porto-v16"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "tracing",
+ "zlib-rs",
 ]
 
 [[package]]

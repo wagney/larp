@@ -1,10 +1,12 @@
-//! V16 Part 1 measurement: DirectStorage decoding cost (`zlib` vs `BCPack`),
-//! decoded-store hit rate, load-time breakdown, and textures bound for draws
-//! before their queued copy has landed/drained.
+//! V16 measurement (`LARP_V16_STATS=1`) and optional `zlib` decoded-result cache
+//! (`LARP_V16_ZLIB_CACHE=1`), both off by default.
 //!
-//! Controlled by `LARP_V16_STATS=1` (off by default). With the switch off,
-//! [`enabled`] returns `false` via a cached `OnceLock` and callers skip all
-//! timing, extra locks, and per-window logging.
+//! Controlled by `LARP_V16_STATS=1` and `LARP_V16_ZLIB_CACHE=1` (off by default).
+//! With the switches off, `enabled()` / `zlib_cache::enabled()` return `false` via
+//! cached `OnceLock`s and callers skip all timing, cache I/O, extra locks, and
+//! per-window logging.
+
+pub mod zlib_cache;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -162,7 +164,9 @@ pub fn enabled() -> bool {
 
 /// Ensures the startup state and timer anchor are initialized (safe to call at boot).
 pub fn init() {
+    let _ = START.get_or_init(Instant::now);
     let _ = enabled();
+    zlib_cache::init();
 }
 
 /// Times `f` under `phase` when `LARP_V16_STATS` is on; otherwise runs `f` directly.
@@ -268,7 +272,9 @@ pub fn record_mip_view_unlanded() {
 /// Marks the first rendered world frame (`>= 500` draws) and logs cumulative
 /// DirectStorage/streaming totals over the boot-to-world load interval.
 pub fn on_world_frame(frame: u64) {
-    if !enabled() {
+    let stats_on = enabled();
+    let cache_on = zlib_cache::enabled();
+    if !stats_on && !cache_on {
         return;
     }
     let elapsed_ms = START
@@ -282,44 +288,56 @@ pub fn on_world_frame(frame: u64) {
     {
         return;
     }
-    let tot = TOT.snapshot_and_reset(false);
-    tracing::info!(
-        "{}",
-        format_load_summary(
-            frame,
-            elapsed_ms as f64 / 1000.0,
-            &tot,
-            STORE_ENTRIES.load(Relaxed),
-            STORE_DATA_BYTES.load(Relaxed),
-        )
-    );
+    let load_s = elapsed_ms as f64 / 1000.0;
+    if stats_on {
+        let tot = TOT.snapshot_and_reset(false);
+        tracing::info!(
+            "{}",
+            format_load_summary(
+                frame,
+                load_s,
+                &tot,
+                STORE_ENTRIES.load(Relaxed),
+                STORE_DATA_BYTES.load(Relaxed),
+            )
+        );
+    }
+    if cache_on {
+        zlib_cache::log_world_load(frame, load_s);
+    }
 }
 
-/// Logs the 5-second per-frame telemetry line for V16 (`LARP_V16_STATS=1`).
+/// Logs the 5-second per-frame telemetry line for V16 (`LARP_V16_STATS=1`) and
+/// the `v16-zlib` cache window/disk summary (`LARP_V16_ZLIB_CACHE=1`).
 pub fn report_window(frames: f64, draws_per_frame: f64) {
-    if !enabled() || frames <= 0.0 {
+    if frames <= 0.0 {
         return;
     }
-    let win = WIN.snapshot_and_reset(true);
-    let tot = TOT.snapshot_and_reset(false);
-    let entries = STORE_ENTRIES.load(Relaxed);
-    let data_bytes = STORE_DATA_BYTES.load(Relaxed);
-    let load_s = match WORLD_REACHED_MS.load(Relaxed) {
-        u64::MAX => None,
-        ms => Some(ms as f64 / 1000.0),
-    };
-    tracing::info!(
-        "{}",
-        format_window_report(
-            frames,
-            draws_per_frame,
-            load_s,
-            &win,
-            &tot,
-            entries,
-            data_bytes,
-        )
-    );
+    if enabled() {
+        let win = WIN.snapshot_and_reset(true);
+        let tot = TOT.snapshot_and_reset(false);
+        let entries = STORE_ENTRIES.load(Relaxed);
+        let data_bytes = STORE_DATA_BYTES.load(Relaxed);
+        let load_s = match WORLD_REACHED_MS.load(Relaxed) {
+            u64::MAX => None,
+            ms => Some(ms as f64 / 1000.0),
+        };
+        tracing::info!(
+            "{}",
+            format_window_report(
+                frames,
+                draws_per_frame,
+                load_s,
+                &win,
+                &tot,
+                entries,
+                data_bytes,
+            )
+        );
+    }
+    if zlib_cache::enabled() {
+        zlib_cache::report_window(frames);
+    }
 }
 
 fn hit_rate_pct(hits: u64, misses: u64) -> f64 {
