@@ -380,7 +380,7 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    if !tracing::enabled!(tracing::Level::DEBUG) && !crate::v20::on() { return; } // porto: V20_STATS prints without DEBUG (LARP_V20_STATS)
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
@@ -430,7 +430,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -467,4 +467,11 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    // porto: V20_STATS — with the switch on, print at INFO (a release build
+    // caps the subscriber at INFO, so a debug! would be built and dropped).
+    if crate::v20::on() && !tracing::enabled!(tracing::Level::DEBUG) {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
 }
