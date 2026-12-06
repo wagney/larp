@@ -1,0 +1,4 @@
+#!/bin/sh
+# The fork's asset policy over what is staged (moesuito-dev/larp).
+# Install once per clone: git config core.hooksPath .githooks
+exec cargo xtask policy --staged

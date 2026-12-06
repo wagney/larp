@@ -1,0 +1,143 @@
+# Syncing the fork with upstream larp
+
+How `moesuito-dev/larp` follows [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) (GPL-3.0). Why the fork exists and what lives in it: [`AGENTS.md`](../../AGENTS.md); the decision: Porto's ADR 0051.
+
+## The branches
+
+| Branch | What it is | Who writes to it |
+|---|---|---|
+| `main` | Upstream's AMD release plus our work. Every change arrives by PR. | PR merges only (the maintainer) |
+| `upstream-amd` | Mirror of upstream's last official AMD release (tag `vX.Y.Z-amd`, on upstream's `amd-test`). | The sync, fast-forward only |
+| `upstream-nvidia` | Mirror of upstream's last official release (tag `vX.Y.Z`, on upstream's `main`). | The sync, fast-forward only |
+| `upstream-pr/<n>-<slug>` | An upstream PR brought in before upstream merges it (below). | Its PR |
+
+- The mirrors are **never** committed to, rebased or force-pushed. They only move forward, to the next release tag.
+- `main` started at `v1.1.6-amd` (`b7ab1fd`).
+
+## Remotes
+
+```sh
+git remote add upstream https://github.com/gamingwithhomie/larp
+git fetch upstream --tags
+```
+
+`origin` is `moesuito-dev/larp`.
+
+## At each official release
+
+We sync at release tags only, not at every push to `amd-test`: a tag is what upstream ships and tests. Upstream merges a release batch into `amd-test` before it tags it (on 2026-12-06, `amd-test` had "Merge main (v1.1.7 batch)" and no `v1.1.7-amd` tag yet): wait for the tag. Below, `X.Y.Z` is the new release.
+
+### 1. Check the tags
+
+```sh
+git fetch upstream --tags
+git merge-base --is-ancestor vX.Y.Z-amd upstream/amd-test   # the AMD tag is on amd-test
+git merge-base --is-ancestor vX.Y.Z upstream/main           # the main tag is on main
+git merge-base --is-ancestor origin/upstream-amd vX.Y.Z-amd # the mirror moves forward
+git merge-base --is-ancestor origin/upstream-nvidia vX.Y.Z
+```
+
+**If one of these fails, stop and tell the maintainer.** Upstream rewrote its history, or the tag is not where it should be.
+
+### 2. Move the mirrors
+
+```sh
+git push origin vX.Y.Z-amd^{commit}:refs/heads/upstream-amd
+git push origin vX.Y.Z^{commit}:refs/heads/upstream-nvidia
+git push origin vX.Y.Z-amd vX.Y.Z                           # keep the tags in the fork too
+```
+
+These are plain pushes, so git refuses anything but a fast-forward. Never add `--force`.
+
+### 3. Merge the release into `main`, by PR
+
+```sh
+git switch -c sync/vX.Y.Z-amd origin/main
+git merge --no-ff vX.Y.Z-amd -m "Merge upstream larp vX.Y.Z-amd"
+# resolve the conflicts (below), then:
+cargo xtask gates
+```
+
+- **Merge, never rebase or squash,** both here and when the PR lands on `main` (the maintainer uses "Create a merge commit"). Upstream's commits must stay in `main` with their own ids. Otherwise every later sync conflicts on everything again.
+- The gates check the policy over `origin/main..HEAD`, which is every upstream commit of the release. **If upstream ships something the policy refuses, stop and tell the maintainer.** Either it gets an exception with its reason (`xtask/src/policy.rs`, `EXCEPTIONS`) or we keep it out.
+- **The PR body:**
+  - the release and its tag's commit;
+  - the conflicts and how each was resolved;
+  - which early-brought upstream PRs this release now contains;
+  - the gate summary.
+
+### 4. After the merge
+
+- Re-check that the image globals Porto's context reader loads (the view, sampler and null-descriptor globals of V5's `v5_context`) are still outside every table larp moves out of the image (the `TABLES` list of `crates/larp-game/src/subrender_table.rs`, `rva` and `len` of each row). If a moved table now covers one, the reader silently reads a stale copy: stop and tell the maintainer before any measured run.
+- For each `upstream-pr/*` branch whose PR this release contains: check that `main` has upstream's version of its files, then delete the branch.
+- Rebuild and re-measure if the release touches the renderer: the numbers of the previous base no longer describe `main`.
+
+## The conflicts to expect
+
+### Where `amd-test` differs from upstream `main`
+
+Upstream's AMD branch is its `main` plus its own commits. At `v1.1.6` / `v1.1.6-amd`, `upstream-nvidia..upstream-amd` is 24 commits in 26 files, and `upstream-nvidia` is an ancestor of `upstream-amd`:
+
+```sh
+git diff --name-status origin/upstream-nvidia origin/upstream-amd
+```
+
+| Area | Files |
+|---|---|
+| Shader translator | `crates/larp-shader/src/emit/bitcode.rs`, `emit/lower.rs`, `emit/mod.rs`, `emit/shader.rs`, `crates/larp-shader/src/lib.rs` |
+| Descriptor heap layout | `crates/larp-gpu/src/descriptor/host.rs` |
+| FSR | `crates/larp-gpu/src/fsr.rs`, `crates/larp-gpu/src/ffx.rs` |
+| Pipelines and caches | `crates/larp-gpu/src/pipeline.rs`, `pipeline/blobs.rs`, `pipeline/created.rs`, `pipeline/created/retry_tests.rs`, `pipeline/created/tests.rs`, `pipeline/host.rs`, `pipeline/make.rs`, `crates/larp-gpu/src/shader_cache.rs` |
+| Replacement shaders | `crates/larp-gpu/src/shader_replace.rs`, `shaders/replace/README.md`, `shaders/replace/6d7fe7745ab9c6d8.compute.hlsl`; added: `0aa7934094794dbf.compute.hlsl`, `6871d6e4b3ac9a10.compute.interface`, `926c46bab3b86bd6.compute.interface` |
+| Frame and host | `crates/larp-gpu/src/frame.rs`, `crates/larp-gpu/src/host.rs` |
+| Settings and docs | `crates/larp-game/src/settings.rs`, `docs/environment-variables.md` |
+
+- **Upstream resolves main-vs-AMD conflicts itself.** It merges `main` into `amd-test` before each AMD release, and we merge the `-amd` tag, so we inherit its resolution.
+- **Our conflicts come from our own edits to these files,** or from an upstream PR we brought early that touches them. Example: larp#424, which touched `descriptor/host.rs` and `docs/environment-variables.md`.
+- The goal of one build that detects the card (ADR 0051 §3) will change exactly these files. Keep that work in our own modules and call into it from the fewest lines possible.
+- Re-run the `git diff` above at every sync and update this table when the list changes.
+
+### Files of ours that touch upstream's
+
+| File | Expected conflict | Resolution |
+|---|---|---|
+| `.cargo/config.toml` | Upstream owns this file (its `[env]` table); we only append an `[alias]` table at its end. A conflict comes if upstream edits the end of the file or adds its own `[alias]`. | Keep upstream's lines and our `xtask` alias; merge two `[alias]` tables into one. |
+| `AGENTS.md`, `CONTRIBUTING.md` | Only if upstream adds files with these names. | Keep ours. Move upstream's text to a section or to `docs/fork/upstream-<name>.md`. |
+| `Cargo.lock` | Only once our own crates (`crates/porto-*`) join the workspace. | Take upstream's file, then `cargo check --workspace` (without `--locked`) to re-add our packages, and commit the result. |
+| Any upstream file with a hook into our code | The lines around the hook. | Keep upstream's code; re-apply the hook call. |
+
+`xtask/`, `docs/fork/` and `.githooks/` are ours alone and never conflict.
+
+`Cargo.lock` changes in most releases (from `v1.1.5-amd` to `v1.1.6-amd`, one line); while we add no crate of our own, it merges cleanly.
+
+## Sync log
+
+| Date | From → to | Kind | Conflicts | Gates |
+|---|---|---|---|---|
+| 2026-12-06 | `v1.1.5-amd` (`1992ff7`) → `v1.1.6-amd` (`b7ab1fd`) | Rehearsal on a throwaway local branch: `v1.1.5-amd` plus the fork's own files, then step 1 (the four ancestry checks, with the `v1.1.5` tags standing in for the mirrors) and step 3 (`git merge --no-ff v1.1.6-amd`). Step 2 was not pushed. | None, as the table above expected: none of our files is touched by the release except `Cargo.lock`, which merged cleanly. | `cargo check --locked --workspace` and the policy (tree, and every commit of the release) on the merge result; see moesuito-dev/larp#2. |
+| 2026-12-06 | `main` + `upstream-pr/424-perf-wave-2` → upstream `amd-test` `c8bffe4` (untagged, the v1.1.7 batch) | Preview only, not a release: checks that the early-brought #424 and our files merge with what comes next. | None. | Not run. |
+
+The first real sync (the next `-amd` tag) adds its row here.
+
+## Bringing an upstream PR in early
+
+When an upstream PR that is not merged yet is worth having now. This is how larp#1 brought [upstream #424](https://github.com/gamingwithhomie/larp/pull/424).
+
+```sh
+git fetch upstream pull/<n>/head
+git rev-parse FETCH_HEAD                                    # the PR's head: write it in the PR body
+git switch -c upstream-pr/<n>-<slug> origin/main
+git merge --no-ff FETCH_HEAD -m "Merge upstream larp PR #<n> (<title>) into the AMD base"
+# resolve the conflicts (keep AMD values where amd-test differs), then:
+cargo xtask gates
+git push -u origin upstream-pr/<n>-<slug>
+```
+
+- **A merge, not a cherry-pick or squash:** the PR's commits keep their author and their ids. When upstream merges the same commits, the next sync recognises them and does not conflict.
+- **If upstream squashes or changes the PR before merging it,** the next sync may conflict in the PR's files. Take upstream's version, unless our resolution was deliberate and the PR body says so (larp#1: the AMD stride line in `descriptor/host.rs`).
+- **The PR body:**
+  - a link to the upstream PR, its author, and the head commit merged;
+  - each conflict and its resolution;
+  - its switches and defaults;
+  - what was and was not measured. Measurements follow [`AGENTS.md`](../../AGENTS.md): Series X, no frame generation.
+- The branch stays until the sync that contains the PR (step 4 above).

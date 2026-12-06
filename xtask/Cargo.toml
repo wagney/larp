@@ -1,0 +1,14 @@
+# The fork's own tooling (moesuito-dev/larp, not upstream larp): the asset
+# policy and the local gates. See AGENTS.md and docs/fork/.
+#
+# Its own workspace on purpose: it is not a member of larp's workspace, so
+# larp's Cargo.toml and Cargo.lock stay as upstream ships them and every
+# upstream merge stays cheap. No dependencies beyond std.
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]

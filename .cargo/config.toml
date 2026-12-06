@@ -3,3 +3,9 @@
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# The fork's own tooling (moesuito-dev/larp): `cargo xtask policy`,
+# `cargo xtask gates`. Its own workspace, built into this one's target folder.
+# Run from the repository's root. See AGENTS.md.
+[alias]
+xtask = "run --quiet --locked --manifest-path xtask/Cargo.toml --target-dir target --"
