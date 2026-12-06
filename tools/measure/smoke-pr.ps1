@@ -37,6 +37,8 @@ param(
     [string]$DataDir = '',
     [string]$Binary = '',
     [string]$Game = '',
+    [string]$FsrPath = '',
+    [string]$DlssPath = '',
     [string]$Sha = '',
     [string]$Note = '',
     [string]$ScenesFile = '',
@@ -53,7 +55,7 @@ if ($Switches.Trim()) { [void](ConvertFrom-SwitchList $Switches) }
 $sceneDef = Get-Scene -Name $Scene -Path $ScenesFile
 $condChoice = Resolve-Condition -Given $Condition -Config $Config -ScriptRoot $PSScriptRoot
 $condName = $condChoice.Condition
-$cfg = Get-HarnessConfig -Config $Config -LogsDir $LogsDir -CacheDir $CacheDir -DataDir $DataDir -ScenesDir $ScenesDir -Binary $Binary -Game $Game
+$cfg = Get-HarnessConfig -Config $Config -LogsDir $LogsDir -CacheDir $CacheDir -DataDir $DataDir -ScenesDir $ScenesDir -Binary $Binary -Game $Game -FsrPath $FsrPath -DlssPath $DlssPath
 
 # ADR 0032 section 1 smoke sizing
 if ($SmokeKind -eq 'pass-through') {
@@ -77,8 +79,10 @@ if ($Switches.Trim()) {
 if ($DryRun) {
     Write-Host "DRY RUN: smoke-pr.ps1 (no lock taken, no game launched)"
     Write-Host "  Task        : $Task"
+    $dryFsr = if ($cfg.FsrPath) { $cfg.FsrPath } elseif ($env:LARP_FSR_PATH) { "$($env:LARP_FSR_PATH) (from LARP_FSR_PATH)" } else { '(UNSET - required when LARP_UPSCALER=fsr)' }
     Write-Host "  CacheDir    : $(if ($cfg.CacheDir) { $cfg.CacheDir } else { '(UNSET - required by control.cmd)' })"
     Write-Host "  DataDir     : $(if ($cfg.DataDir) { $cfg.DataDir } else { '(UNSET - required by control.cmd)' })"
+    Write-Host "  FsrPath     : $dryFsr"
     Write-Host "  SmokeKind   : $SmokeKind (${measureSec} s, shots every ${shotEverySec} s -> contact sheet ${sheetCount} tiles)"
     Write-Host "  Scene       : $Scene (canonical: $(if ($sceneDef.AliasOf) { $sceneDef.AliasOf } else { $Scene }))"
     Write-Host "  Console     : $Console (frame generation off)"
@@ -130,6 +134,8 @@ if ($CheckInert -and -not $inertLogPath) {
     if ($DataDir) { $inertArgs += @('-DataDir', $DataDir) }
     if ($Binary) { $inertArgs += @('-Binary', $Binary) }
     if ($Game) { $inertArgs += @('-Game', $Game) }
+    if ($FsrPath) { $inertArgs += @('-FsrPath', $FsrPath) }
+    if ($DlssPath) { $inertArgs += @('-DlssPath', $DlssPath) }
     if ($Sha) { $inertArgs += @('-Sha', $Sha) }
     if ($ScenesFile) { $inertArgs += @('-ScenesFile', $ScenesFile) }
     if ($ScenesDir) { $inertArgs += @('-ScenesDir', $ScenesDir) }
@@ -181,6 +187,8 @@ if ($CacheDir) { $smokeArgs += @('-CacheDir', $CacheDir) }
 if ($DataDir) { $smokeArgs += @('-DataDir', $DataDir) }
 if ($Binary) { $smokeArgs += @('-Binary', $Binary) }
 if ($Game) { $smokeArgs += @('-Game', $Game) }
+if ($FsrPath) { $smokeArgs += @('-FsrPath', $FsrPath) }
+if ($DlssPath) { $smokeArgs += @('-DlssPath', $DlssPath) }
 if ($Sha) { $smokeArgs += @('-Sha', $Sha) }
 if ($ScenesFile) { $smokeArgs += @('-ScenesFile', $ScenesFile) }
 if ($ScenesDir) { $smokeArgs += @('-ScenesDir', $ScenesDir) }

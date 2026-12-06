@@ -89,13 +89,16 @@ R_SHADER_MISSES = re.compile(
     r"shaders:?\s+from the cache and translated so far hits=\d+ misses=(\d+)"
 )
 
-# Porto E21 mid-game pipeline/translation probe (LARP_E21_PROBE=1, PR #15 crates/porto-e21probe/src/lib.rs):
+# Porto E21 mid-game pipeline/translation probe (LARP_E21_PROBE=1, crates/porto-e21probe/src/lib.rs):
 #   banner (lib.rs:79-81): "e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play"
-#   boot   (lib.rs:590-593): "e21: the boot, until the title got its input: ..."
-#   make   (lib.rs:419-440): "... translations=N ... e21: a pipeline made in play"
-#   loose  (lib.rs:470-480): "... e21: a translation outside a pipeline make"
-#   5 s    (lib.rs:256-260,600-602, emitted only when !window.is_empty()):
-#          "e21: the last 5 s: makes: drawing threads D in ..., workers W in ..., other O in ...; ... translations T in ... (...), OUT in ... of them outside a make; ..."
+#   boot   (lib.rs:609-612): "e21: the boot, until the title got its input: <the 5 s line's counts>"
+#   make   (lib.rs:425-444): "... translations=N ... e21: a pipeline made in play"
+#   loose  (lib.rs:482): "... e21: a translation outside a pipeline make"
+#   5 s    (lib.rs:184-191,259-277,620-624; emitted only when the window is not empty):
+#          "e21: the last 5 s: makes: drawing threads D in X ms (longest Y), workers W in X ms (longest Y),
+#           other O in X ms (longest Y); drawing threads' waits N in X ms (longest Y); translations T in X ms
+#           (longest Y) (cache F found, M missed, S written), OUT of them outside a make; driver: ...
+#           (draws skipped since the hold: N)"
 R_E21_BANNER = re.compile(
     r"e21 probe \(LARP_E21_PROBE=1\):|e21: the boot, until the title got its input:"
 )
@@ -108,7 +111,8 @@ R_E21_OUTSIDE = re.compile(
 )
 R_E21_5S = re.compile(
     r"(\d\d:\d\d:\d\d)\.\d+Z.*e21: the last 5 s: makes: drawing threads (\d+) in [^,]+, "
-    r"workers (\d+) in [^,]+, other (\d+) in [^;]+;.*?translations (\d+) in [^)]+\),\s*(\d+) in "
+    r"workers (\d+) in [^,]+, other (\d+) in [^;]+;.*?translations (\d+) in [^;]+"
+    r"\(cache \d+ found, \d+ missed, \d+ written\),\s*(\d+)(?:\s+in\s+[^;]+?)?\s+of them outside a make"
 )
 
 # Diagnostic log memory fallback lines (copystat.rs & host.rs):
@@ -119,7 +123,41 @@ R_VRAM_LOG = re.compile(
     r"(\d\d:\d\d:\d\d)\.\d+Z.*video memory as the system counts it,.*?the card's own:\s+budget\s+(\d+)\s+MB,\s+in use\s+(\d+)\s+MB"
 )
 
+# Active LARP_* environment lines in control.cmd RUN HEADER:
+R_ENV_UPSCALER = re.compile(r"^LARP_UPSCALER=(.*)$")
+R_ENV_RESOLUTION = re.compile(r"^LARP_RESOLUTION=(.*)$")
+
+# Upscaler FidelityFX context creation (crates/larp-gpu/src/dlss.rs:950-959):
+#   2026-12-06T10:37:10.962282Z  INFO larp_gpu::dlss: upscaler: the title made its FidelityFX context upscaler="FSR" flags=0x29 hdr=true depth_inverted=true auto_exposure=true max_render=1920x1080 max_upscale=3840x2160
+R_FFX_CONTEXT = re.compile(
+    r'larp_gpu::dlss:\s+upscaler:\s+the title made its FidelityFX context\s+'
+    r'upscaler="([^"]+)".*?\bmax_render=(\d+x\d+)\s+max_upscale=(\d+x\d+)'
+)
+
+# Startup upscaler availability failure (apps/larp/src/run.rs:356):
+#   dlss           FSR not there: LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)
+R_UPSCALER_NOT_THERE = re.compile(
+    r"^dlss\s+(FSR|DLSS|DittoSR)\s+not there:\s*(.+)$"
+)
+
 R_WINDOW_SPEC = re.compile(r"^(.*)@(\d{1,2}:\d{2}:\d{2})-(\d{1,2}:\d{2}:\d{2})$")
+
+
+def _normalize_upscaler(raw: str) -> Optional[str]:
+    """Map LARP_UPSCALER values (crates/larp-hle/src/settings.rs:219-226) to larp_gpu::dlss::name()."""
+    val = raw.strip()
+    if not val:
+        return None
+    low = val.lower()
+    if low in ("0", "off"):
+        return "OWN"
+    if low in ("1", "dlss"):
+        return "DLSS"
+    if low in ("2", "fsr"):
+        return "FSR"
+    if low in ("3", "dittosr"):
+        return "DittoSR"
+    return val
 
 
 def parse_clock(arg: Optional[str], flag: str) -> str:
@@ -227,6 +265,12 @@ class RunSummary:
     warm_blind_spot: str = E21_BLIND_SPOT_NOTICE
     note: str = ""
     console: str = ""
+    asked_upscaler: Optional[str] = None
+    asked_resolution: Optional[str] = None
+    active_upscaler: Optional[str] = None
+    max_render: Optional[str] = None
+    max_upscale: Optional[str] = None
+    upscaler_valid: bool = True
     sheet_path: str = ""
     warnings: List[str] = field(default_factory=list)
 
@@ -344,6 +388,8 @@ def analyze_log(
     e21_5s_rows: List[Tuple[str, int, int, int]] = []
     mem_log_priv: List[Tuple[str, float, float]] = []
     vram_log_used: List[Tuple[str, float]] = []
+    in_env_header = False
+    missing_upscalers: Dict[str, str] = {}
 
     with p.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -352,6 +398,34 @@ def analyze_log(
                 continue
             if line.startswith("Console   :"):
                 summary.console = line.split(":", 1)[1].strip()
+                continue
+            stripped = line.strip()
+            if stripped == "--- Active LARP_* env ---":
+                in_env_header = True
+                continue
+            if in_env_header:
+                if stripped.startswith("==="):
+                    in_env_header = False
+                    continue
+                m = R_ENV_UPSCALER.match(stripped)
+                if m:
+                    summary.asked_upscaler = _normalize_upscaler(m.group(1))
+                    continue
+                m = R_ENV_RESOLUTION.match(stripped)
+                if m:
+                    summary.asked_resolution = m.group(1).strip() or None
+                    continue
+
+            m = R_UPSCALER_NOT_THERE.match(stripped)
+            if m:
+                missing_upscalers[m.group(1)] = m.group(2).strip()
+                continue
+
+            m = R_FFX_CONTEXT.search(line)
+            if m:
+                summary.active_upscaler = m.group(1)
+                summary.max_render = m.group(2)
+                summary.max_upscale = m.group(3)
                 continue
 
             m = R_HOST_LARP.search(line)
@@ -614,6 +688,36 @@ def analyze_log(
         and (summary.e21_probe_count is None or summary.e21_probe_count == 0)
     )
 
+    # Upscaler & output resolution verification (crates/larp-gpu/src/dlss.rs:128-137,950-959):
+    # When LARP_UPSCALER asks for FSR/DLSS/DittoSR but its runtime DLL is missing, larp silently
+    # falls back to the title's own TAA2 upscaler and never calls ffxCreateContext on Series X.
+    if summary.asked_upscaler in ("FSR", "DLSS", "DittoSR") and summary.n_5s > 0:
+        if summary.active_upscaler is None:
+            summary.upscaler_valid = False
+            why = missing_upscalers.get(summary.asked_upscaler)
+            detail = f": {why}" if why else ""
+            summary.warnings.append(
+                f"upscaler mismatch: requested {summary.asked_upscaler} via LARP_UPSCALER, "
+                f"but no FidelityFX context was created (silent fallback to the title's own TAA2 upscaler{detail})"
+            )
+        elif summary.active_upscaler != summary.asked_upscaler:
+            summary.upscaler_valid = False
+            summary.warnings.append(
+                f"upscaler mismatch: requested {summary.asked_upscaler} via LARP_UPSCALER, "
+                f"but FidelityFX context used {summary.active_upscaler} "
+                f"(max_render={summary.max_render}, max_upscale={summary.max_upscale})"
+            )
+    if (
+        summary.asked_resolution
+        and summary.max_upscale
+        and summary.max_upscale.lower() != summary.asked_resolution.lower()
+    ):
+        summary.upscaler_valid = False
+        summary.warnings.append(
+            f"upscale resolution mismatch: requested LARP_RESOLUTION={summary.asked_resolution}, "
+            f"but FidelityFX context max_upscale={summary.max_upscale} (max_render={summary.max_render})"
+        )
+
     # Memory & local VRAM: prefer companion <log>.mem.csv, fallback to larp debug memory log lines.
     mem_path = Path(mem_csv_override) if mem_csv_override else p.with_suffix(".mem.csv")
     lv, pg, wg, mem_fell_back = _read_mem_csv(mem_path, w_from, w_to)
@@ -651,12 +755,17 @@ def analyze_log(
 
 
 def summarize_arm(runs: Sequence[RunSummary]) -> Dict[str, object]:
-    warm_runs = [r for r in runs if r.warm]
-    pool = warm_runs if warm_runs else list(runs)
+    # A run whose upscaler or output size is not the one asked for (upscaler_valid False: larp fell
+    # back to the title's own TAA2, or another upscaler or size answered) measured another condition:
+    # it is left out of the arm's numbers and of its warm count, like a not-warm run.
+    valid_runs = [r for r in runs if r.upscaler_valid]
+    warm_runs = [r for r in valid_runs if r.warm]
+    pool = warm_runs if warm_runs else valid_runs
     return {
         "total_runs": len(runs),
         "warm_runs": len(warm_runs),
-        "not_warm_runs": len(runs) - len(warm_runs),
+        "not_warm_runs": len([r for r in runs if not r.warm]),
+        "upscaler_mismatch_runs": len(runs) - len(valid_runs),
         "using_warm_only": bool(warm_runs),
         "fps": median_or_nan([r.fps for r in pool if not math.isnan(r.fps)]),
         "ms_frame": median_or_nan([r.ms_frame for r in pool if not math.isnan(r.ms_frame)]),
@@ -691,7 +800,7 @@ def format_run_table(runs: Sequence[RunSummary], markdown: bool = False) -> str:
         )
         for r in runs:
             win = f"{r.window_from or '?'}-{r.window_to or '?'}"
-            warm_s = "warm" if r.warm else "not-warm"
+            warm_s = ("warm" if r.warm else "not-warm") if r.upscaler_valid else "upscaler-mismatch"
             over_s = f"{r.over_100_count}" if r.over_100_exact else f"{r.over_100_count} intv"
             sheet_s = Path(r.sheet_path).name if r.sheet_path and r.sheet_path != "none" else "-"
             lines.append(
@@ -708,7 +817,7 @@ def format_run_table(runs: Sequence[RunSummary], markdown: bool = False) -> str:
         lines.append("-" * len(hdr))
         for r in runs:
             win = f"{r.window_from or '?'}-{r.window_to or '?'}"
-            warm_s = "warm" if r.warm else "not-warm"
+            warm_s = ("warm" if r.warm else "not-warm") if r.upscaler_valid else "mismatch"
             over_s = f"{r.over_100_count}" if r.over_100_exact else f"{r.over_100_count}i"
             lines.append(
                 "%-12s %-17s %-8s %5d %6s %6s %6s %6s %7s %8s %8s %7s %7s"
@@ -720,6 +829,20 @@ def format_run_table(runs: Sequence[RunSummary], markdown: bool = False) -> str:
                 )
             )
     return "\n".join(lines)
+
+
+def format_upscaler_line(runs: Sequence[RunSummary]) -> Optional[str]:
+    parts: List[str] = []
+    for r in runs:
+        if r.active_upscaler:
+            tag = "" if r.upscaler_valid else " [MISMATCH]"
+            parts.append(f"{r.name}={r.active_upscaler}({r.max_render}->{r.max_upscale}){tag}")
+        elif r.asked_upscaler == "OWN":
+            parts.append(f"{r.name}=OWN(title TAA2)")
+        elif r.asked_upscaler:
+            tag = "" if r.upscaler_valid else " [MISMATCH]"
+            parts.append(f"{r.name}=NONE(asked {r.asked_upscaler}){tag}")
+    return f"Upscaler context: {', '.join(parts)}" if parts else None
 
 
 def format_spikes(runs: Sequence[RunSummary]) -> List[str]:
@@ -770,7 +893,7 @@ def format_ab_report(
 
     lines: List[str] = []
     if markdown:
-        lines.append("### Arm summary (warm runs only when available)")
+        lines.append("### Arm summary (warm runs only when available; upscaler-mismatch runs left out)")
         lines.append("")
         lines.append("| Metric | Control (`off`) | Test (`on`) | Delta | Assessment |")
         lines.append("|---|---:|---:|---:|---|")
@@ -779,6 +902,11 @@ def format_ab_report(
             + ("ok (>= 3 warm/arm)" if off_s["warm_runs"] >= 3 and on_s["warm_runs"] >= 3 else "INCOMPLETE (< 3 warm/arm)")
             + " |"
         )
+        if off_s["upscaler_mismatch_runs"] or on_s["upscaler_mismatch_runs"]:
+            lines.append(
+                f"| Upscaler-mismatch runs (left out) | {off_s['upscaler_mismatch_runs']} | {on_s['upscaler_mismatch_runs']} | - | "
+                "not the asked upscaler or output size: see the warnings |"
+            )
         lines.append(
             f"| fps (median) | {fmt_num(off_s['fps'])} | {fmt_num(on_s['fps'])} | {fmt_num(fps_d, 1)}% | {_verdict(fps_d, True)} |"
         )
@@ -816,6 +944,11 @@ def format_ab_report(
         lines.append("=== A/B COMPARISON (Control 'off' vs Test 'on') ===")
         lines.append(
             f"Warm runs  : off={off_s['warm_runs']}/{off_s['total_runs']}  on={on_s['warm_runs']}/{on_s['total_runs']}"
+            + (
+                f"  (upscaler-mismatch, left out: off={off_s['upscaler_mismatch_runs']} on={on_s['upscaler_mismatch_runs']})"
+                if off_s["upscaler_mismatch_runs"] or on_s["upscaler_mismatch_runs"]
+                else ""
+            )
         )
         lines.append(
             f"fps        : off={fmt_num(off_s['fps'])}  on={fmt_num(on_s['fps'])}  delta={fmt_num(fps_d)}% ({_verdict(fps_d, True)})"
@@ -848,6 +981,9 @@ def format_ab_report(
     lines.append("#### Frames / intervals > 100 ms (UTC)")
     lines.extend(format_spikes(all_runs))
     lines.append("")
+    upscaler_line = format_upscaler_line(all_runs)
+    if upscaler_line:
+        lines.append(upscaler_line)
     counters = all_runs[0].warm_counters if all_runs else "larp_gpu::host 'being made'"
     blind = all_runs[0].warm_blind_spot if all_runs else E21_BLIND_SPOT_NOTICE
     lines.append(f"Warm check counter: {counters}")
@@ -986,6 +1122,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for line in format_spikes(runs):
         print(line)
     print("")
+    upscaler_line = format_upscaler_line(runs)
+    if upscaler_line:
+        print(upscaler_line)
     print(f"Warm check counter: {runs[0].warm_counters}")
     print(f"Warm check blind spot: {runs[0].warm_blind_spot}")
     return 0

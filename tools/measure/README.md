@@ -7,7 +7,7 @@ Adapted from `moesuito-dev/victory-native` (`tools/measure/` at commit `de82dc15
 1. Targets `larp.exe` while sharing the machine queue (`LockDir`) with `victory-native` and detecting both `larp` and `victory` processes so runs never overlap.
 2. Reads `larp_gpu::host` 5-second frame lines and `"times between presents"` reports.
 3. Sends `Shift` (`VK_LSHIFT` `0xA0`, scan `0x2A`, configurable via `-LoadKey`) as `larp`'s start-screen load key instead of `Enter` (`larp`'s `gameinput::host::keys` omits generic `0x10..=0x12` and polls `0xA0`/`0xA1`).
-4. Launches `larp.exe` via `control.cmd` with `NO_COLOR=1`, Series X profile, full pinned measurement settings (`LARP_FRAME_GENERATION=off`, `LARP_UPSCALER=fsr`, `LARP_UPSCALER_SCALE=0.5`, `LARP_RESOLUTION=3840x2160`, `LARP_FRAME_RATE=60`, `LARP_LANGUAGE=en`), explicit `LARP_CACHE_DIR` / `LARP_DATA_DIR` (refusing unset or `%LOCALAPPDATA%` paths), a pinned `settings.ini` (backed up and restored in `finally`), and arm `LARP_*` switches.
+4. Launches `larp.exe` via `control.cmd` with `NO_COLOR=1`, Series X profile, full pinned measurement settings (`LARP_FRAME_GENERATION=off`, `LARP_UPSCALER=fsr`, `LARP_UPSCALER_SCALE=0.5`, `LARP_RESOLUTION=3840x2160`, `LARP_FRAME_RATE=60`, `LARP_LANGUAGE=en`), explicit `LARP_CACHE_DIR` / `LARP_DATA_DIR` (refusing unset or `%LOCALAPPDATA%` paths), pre-flight verification of `amd_fidelityfx_loader_dx12.dll` when `LARP_UPSCALER=fsr`, fail-fast Administrator refusal before taking any lock, a pinned `settings.ini` (backed up and restored in `finally`), and arm `LARP_*` switches.
 
 ## Local machine setup (`harness.psd1`)
 
@@ -23,6 +23,8 @@ Create an **untracked** `harness.psd1` above your worktrees (or point `$env:HARN
     ScenesDir        = 'X:\larp-bench\saves\scenes'
     Binary           = 'X:\larp-bench\bin\larp.exe'
     Game             = 'X:\games\title\game_scarlett_master.exe'
+    FsrPath          = 'X:\larp-bench\bin\fsr'  # REQUIRED when LARP_UPSCALER=fsr (folder with amd_fidelityfx_loader_dx12.dll)
+    # DlssPath       = 'X:\larp-bench\bin\dlss' # optional (LARP_DLSS_PATH)
     # WorkDir        = 'X:\larp-bench\runtime'  # optional; defaults to repo root
     # ShaderReplaceDir = 'X:\larp-bench\bin\shader-replace'  # compiled .dxil/.views/.interface folder (not shaders\replace\ .hlsl sources)
     # DefaultCondition = 'clean'                # only machine A sets stream-*
@@ -30,6 +32,14 @@ Create an **untracked** `harness.psd1` above your worktrees (or point `$env:HARN
 ```
 
 > **Never run the game or harness as Administrator:** GPU drivers keep a separate shader cache under elevation. Keep the executable name constant (`larp.exe`) across builds for the same reason.
+
+## NVIDIA hardware runners (`upstream-nvidia` route)
+
+`main` in `moesuito-dev/larp` tracks upstream's AMD line and is not meant to run on an NVIDIA GPU today (see [`AGENTS.md`](../../AGENTS.md) and [`docs/fork/SYNC.md`](../../docs/fork/SYNC.md)). Until the unified build lands (`docs/fork/v19-plan.md`):
+
+- An NVIDIA hardware runner taking a task's measurement rows builds the fork's `upstream-nvidia` branch (the mirror of the last upstream NVIDIA release taken by the sync), not `main`.
+- Apply the PR's commits on the test arm only, keeping `upstream-nvidia` without the PR as the control arm so both arms on that machine differ only by the PR.
+- Record the pinned `upstream-nvidia` SHA (not `main`'s) and declare the NVIDIA route in the runner row per Porto ADR 0044. Cross-vendor pairs do not share the same upstream release base.
 
 ## Common commands
 
@@ -39,7 +49,7 @@ Create an **untracked** `harness.psd1` above your worktrees (or point `$env:HARN
 pwsh -NoProfile -File tools/measure/ab-run.ps1 -Task v16 -Switch "LARP_V16_OPT=1" -Scene street
 ```
 
-Queues as a declared batch (`ab-v16`) through `machine-turn.ps1`, alternates `off`/`on` (`ABBA`), captures every 15 s, generates contact sheets, checks warm cache status (retrying `not-warm` runs up to 2 times per arm), and writes a Markdown report via `summarize_run.py --ab --markdown`.
+Queues as a declared batch (`ab-v16`) through `machine-turn.ps1`, alternates `off`/`on` (`ABBA`), captures every 15 s, generates contact sheets, checks warm cache status (retrying `not-warm` runs up to 2 times per arm), and writes a Markdown report via `summarize_run.py --ab --markdown`. A run whose upscaler or output size is not the one asked for (larp's `upscaler: the title made its FidelityFX context` line, or none when larp fell back to the title's own TAA2) is marked `upscaler-mismatch` and left out of its arm's numbers and warm count, like a `not-warm` run.
 
 ### Single-arm `main` baseline battery (3x300 s)
 

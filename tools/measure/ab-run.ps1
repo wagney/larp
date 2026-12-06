@@ -47,6 +47,8 @@ param(
     [string]$DataDir = '',
     [string]$Binary = '',
     [string]$Game = '',
+    [string]$FsrPath = '',
+    [string]$DlssPath = '',
     [string]$Sha = '',
     [string]$Note = '',
     [string]$ScenesFile = '',
@@ -85,7 +87,7 @@ $sceneDef = Get-Scene -Name $Scene -Path $ScenesFile
 $condChoice = Resolve-Condition -Given $Condition -Config $Config -ScriptRoot $PSScriptRoot
 $condName = $condChoice.Condition
 
-$cfg = Get-HarnessConfig -Config $Config -LogsDir $LogsDir -CacheDir $CacheDir -DataDir $DataDir -ScenesDir $ScenesDir -Binary $Binary -Game $Game
+$cfg = Get-HarnessConfig -Config $Config -LogsDir $LogsDir -CacheDir $CacheDir -DataDir $DataDir -ScenesDir $ScenesDir -Binary $Binary -Game $Game -FsrPath $FsrPath -DlssPath $DlssPath
 $lockDir = $cfg.LockDir
 $logsDirResolved = $cfg.LogsDir
 
@@ -113,8 +115,10 @@ $schedule = Build-Schedule -Count $Runs -Pattern $Order -SingleArm:$BaselineOnly
 if ($DryRun) {
     Write-Host "DRY RUN: ab-run.ps1 (no lock taken, no game launched)"
     Write-Host "  Batch task : $batchTask (LockDir: $lockDir)"
+    $dryFsr = if ($cfg.FsrPath) { $cfg.FsrPath } elseif ($env:LARP_FSR_PATH) { "$($env:LARP_FSR_PATH) (from LARP_FSR_PATH)" } else { '(UNSET - required when LARP_UPSCALER=fsr)' }
     Write-Host "  CacheDir   : $(if ($cfg.CacheDir) { $cfg.CacheDir } else { '(UNSET - required by control.cmd)' })"
     Write-Host "  DataDir    : $(if ($cfg.DataDir) { $cfg.DataDir } else { '(UNSET - required by control.cmd)' })"
+    Write-Host "  FsrPath    : $dryFsr"
     Write-Host "  Scene      : $Scene (canonical: $(if ($sceneDef.AliasOf) { $sceneDef.AliasOf } else { $Scene }))"
     Write-Host "  Console    : $Console (frame generation off)"
     Write-Host "  Condition  : $(Format-ConditionChoice $condChoice)"
@@ -149,6 +153,8 @@ if (-not $member) {
     if ($DataDir) { $forward += @('-DataDir', $DataDir) }
     if ($Binary) { $forward += @('-Binary', $Binary) }
     if ($Game) { $forward += @('-Game', $Game) }
+    if ($FsrPath) { $forward += @('-FsrPath', $FsrPath) }
+    if ($DlssPath) { $forward += @('-DlssPath', $DlssPath) }
     if ($Sha) { $forward += @('-Sha', $Sha) }
     if ($Note) { $forward += @('-Note', $Note) }
     if ($ScenesFile) { $forward += @('-ScenesFile', $ScenesFile) }
@@ -212,6 +218,8 @@ while ($queue.Count -gt 0) {
     if ($DataDir) { $runArgs += @('-DataDir', $DataDir) }
     if ($Binary) { $runArgs += @('-Binary', $Binary) }
     if ($Game) { $runArgs += @('-Game', $Game) }
+    if ($FsrPath) { $runArgs += @('-FsrPath', $FsrPath) }
+    if ($DlssPath) { $runArgs += @('-DlssPath', $DlssPath) }
     if ($Sha) { $runArgs += @('-Sha', $Sha) }
     if ($ScenesFile) { $runArgs += @('-ScenesFile', $ScenesFile) }
     if ($ScenesDir) { $runArgs += @('-ScenesDir', $ScenesDir) }

@@ -16,6 +16,8 @@ setlocal EnableExtensions EnableDelayedExpansion
 ::   HARNESS_DATA_DIR        explicit LARP_DATA_DIR (required; parent of DataDir, never %LOCALAPPDATA%)
 ::   HARNESS_WORKDIR         working directory (default: repository root)
 ::   HARNESS_SHADER_REPLACE  optional override for LARP_SHADER_REPLACE
+::   HARNESS_FSR_PATH        optional override for LARP_FSR_PATH (required when LARP_UPSCALER=fsr)
+::   HARNESS_DLSS_PATH       optional override for LARP_DLSS_PATH
 ::   HARNESS_SHA             git SHA of the fork build, for the log header
 ::   HARNESS_NOTE            note line for the log header
 ::   HARNESS_CONSOLE         series-x (default) or series-s
@@ -70,9 +72,13 @@ set "LARP_RESOLUTION=3840x2160"
 set "LARP_FRAME_RATE=60"
 set "LARP_LANGUAGE=en"
 if defined HARNESS_SHADER_REPLACE set "LARP_SHADER_REPLACE=%HARNESS_SHADER_REPLACE%"
+if defined HARNESS_FSR_PATH set "LARP_FSR_PATH=%HARNESS_FSR_PATH%"
+if defined HARNESS_DLSS_PATH set "LARP_DLSS_PATH=%HARNESS_DLSS_PATH%"
 
 :: Apply arm switches on top of the control baseline
 if defined HARNESS_SWITCHES call :set_switches
+call :require_upscaler_ready
+if errorlevel 1 exit /b 1
 set "LARP_EXE=%HARNESS_BINARY%"
 
 if not exist "%LARP_EXE%" ( echo [ERROR] larp.exe not found: "%LARP_EXE%" & exit /b 1 )
@@ -136,6 +142,21 @@ if defined _TMP (
 call set "_HEAD=%%_VAL:~0,!_N!%%"
 if /i "!_HEAD!"=="!_PREFIX!" (
     echo [ERROR] %~1 must not be under %%LOCALAPPDATA%% ^("!_VAL!"^): set an explicit folder outside %%LOCALAPPDATA%%.
+    endlocal & exit /b 1
+)
+endlocal & exit /b 0
+
+:require_upscaler_ready
+if /i not "%LARP_UPSCALER%"=="fsr" if not "%LARP_UPSCALER%"=="2" exit /b 0
+if not defined LARP_FSR_PATH (
+    echo [ERROR] LARP_UPSCALER=%LARP_UPSCALER% requires LARP_FSR_PATH pointing to the folder containing amd_fidelityfx_loader_dx12.dll.
+    exit /b 1
+)
+setlocal EnableDelayedExpansion
+set "_FSR=%LARP_FSR_PATH%"
+if "!_FSR:~-1!"=="\" set "_FSR=!_FSR:~0,-1!"
+if not exist "!_FSR!\amd_fidelityfx_loader_dx12.dll" (
+    echo [ERROR] amd_fidelityfx_loader_dx12.dll not found under LARP_FSR_PATH ^("!_FSR!"^); without it larp silently falls back to the title's own upscaler.
     endlocal & exit /b 1
 )
 endlocal & exit /b 0

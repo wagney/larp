@@ -69,6 +69,8 @@ param(
     [string]$Game = '',
     [string]$WorkDir = '',
     [string]$ShaderReplaceDir = '',
+    [string]$FsrPath = '',
+    [string]$DlssPath = '',
     [string]$Switches = '',
     [int]$CompilerWaitSec = 900,
     [switch]$NoBootSample,
@@ -117,7 +119,8 @@ if ($DataRoot) {
 }
 
 $cfg = Get-HarnessConfig -Config $Config -Bat $Bat -LogsDir $LogsDir -CacheDir $CacheDir -DataDir $DataDir -RestoreSave $RestoreSave `
-    -ScenesDir $ScenesDir -Binary $Binary -Game $Game -WorkDir $WorkDir -ShaderReplaceDir $ShaderReplaceDir
+    -ScenesDir $ScenesDir -Binary $Binary -Game $Game -WorkDir $WorkDir -ShaderReplaceDir $ShaderReplaceDir `
+    -FsrPath $FsrPath -DlssPath $DlssPath
 $larpDataRoot = if ($wantLarpDataDir) { $wantLarpDataDir } else { Resolve-LarpDataRoot $cfg.DataDir }
 
 # Read the Scene parameter once into $sceneName; keep the load timestamp in $sceneAt
@@ -206,6 +209,10 @@ if ($control) {
     if (-not $cfg.DataDir -or -not $larpDataRoot) { throw 'control launcher requires an explicit DataDir (parent sets LARP_DATA_DIR): pass -DataDir or set DataDir in harness.psd1 (never fall back to %LOCALAPPDATA%)' }
     if (Test-UnderLocalAppData $cfg.CacheDir) { throw "control launcher refuses CacheDir under %LOCALAPPDATA% ('$($cfg.CacheDir)'): set CacheDir outside %LOCALAPPDATA% in harness.psd1 or pass -CacheDir" }
     if ((Test-UnderLocalAppData $cfg.DataDir) -or (Test-UnderLocalAppData $larpDataRoot)) { throw "control launcher refuses DataDir under %LOCALAPPDATA% ('$($cfg.DataDir)'): set DataDir outside %LOCALAPPDATA% in harness.psd1 or pass -DataDir" }
+    $harnessSwitches = if ($Fast) { (@($Switches, 'LARP_SKIP_BINK=1') | Where-Object { $_ }) -join ';' } else { $Switches }
+    $effectiveFsrPath = if ($cfg.FsrPath) { $cfg.FsrPath } else { [string]$env:LARP_FSR_PATH }
+    $effectiveDlssPath = if ($cfg.DlssPath) { $cfg.DlssPath } else { [string]$env:LARP_DLSS_PATH }
+    [void](Assert-ControlUpscalerReady -Switches $harnessSwitches -FsrPath $effectiveFsrPath)
     $env:HARNESS_BINARY = $cfg.Binary
     $env:HARNESS_GAME = $cfg.Game
     $env:HARNESS_LOGS = $logs
@@ -213,7 +220,9 @@ if ($control) {
     $env:HARNESS_DATA_DIR = $larpDataRoot
     $env:HARNESS_WORKDIR = $cfg.WorkDir
     $env:HARNESS_SHADER_REPLACE = $cfg.ShaderReplaceDir
-    $env:HARNESS_SWITCHES = if ($Fast) { (@($Switches, 'LARP_SKIP_BINK=1') | Where-Object { $_ }) -join ';' } else { $Switches }
+    $env:HARNESS_FSR_PATH = $effectiveFsrPath
+    $env:HARNESS_DLSS_PATH = $effectiveDlssPath
+    $env:HARNESS_SWITCHES = $harnessSwitches
     $env:HARNESS_SHA = $Sha
     $env:HARNESS_CONSOLE = $consoleName
     if ($Note) { $env:HARNESS_NOTE = $Note } else { $env:HARNESS_NOTE = '' }
@@ -376,6 +385,10 @@ $pmCapture = $null; $pmTmp = Join-Path $logs "presentmon-run-$PID.csv"
 $turn = $null
 $sceneRestored = $false
 $backupDigest = if (($sceneName -or $Interactive) -and $cfg.RestoreSave) { Get-SaveDigest $cfg.RestoreSave } else { '' }
+
+if ($control -and (Test-RunningAsAdmin)) {
+    throw 'control launcher refuses to run as Administrator: GPU drivers keep a separate shader cache under elevation (close this elevated shell and run from a standard user terminal)'
+}
 
 try {
     if ($larpDataRoot -and $Switches -notmatch '(?i)(?:^|;)\s*LARP_DATA_DIR=') {

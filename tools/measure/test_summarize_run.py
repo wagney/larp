@@ -53,6 +53,7 @@ class TestSummarizeRun(unittest.TestCase):
         priv_gb: float = 12.4,
         ws_gb: float = 10.8,
         extra_lines: list[str] | None = None,
+        env_lines: list[str] | None = None,
         write_mem_csv: bool = True,
         mem_ts: tuple[str, str] = ("10:01:02", "10:01:08"),
         write_pm_csv: bool = False,
@@ -64,10 +65,16 @@ class TestSummarizeRun(unittest.TestCase):
             f"Note      : test {name}",
             "--- Active LARP_* env ---",
             "LARP_FRAME_GENERATION=off",
-            "==================",
-            # Load line outside measurement window with pipelines being made: must NOT poison window warm check
-            _host_line("10:00:05", 10.0, draws=20, being_made=5),
         ]
+        if env_lines:
+            lines.extend(env_lines)
+        lines.extend(
+            [
+                "==================",
+                # Load line outside measurement window with pipelines being made: must NOT poison window warm check
+                _host_line("10:00:05", 10.0, draws=20, being_made=5),
+            ]
+        )
         if blobs_before is not None:
             lines.append(
                 f'2026-12-06T10:00:30.000000Z DEBUG larp_gpu::pipeline::blobs: pipeline blobs since the start: '
@@ -221,14 +228,14 @@ class TestSummarizeRun(unittest.TestCase):
         self.assertIn("E21 probe (LARP_E21_PROBE=1)", r_ok.warm_counters)
         self.assertIn("active in log", r_ok.warm_blind_spot)
 
-        # Per-make line + matching 5 s line: must NOT double-count, must mark not-warm
+        # Per-make line + matching real 5 s line (lib.rs:260-264): must NOT double-count, must mark not-warm
         log_make = self._write_run(
             "e21_make",
             fps=25.0,
             extra_lines=[
                 "2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play",
-                '2026-12-06T10:01:04.000000Z  INFO porto_e21probe: kind="graphics" who="drawing" translations=2 cache_found=0 cache_missed=2 e21: a pipeline made in play',
-                "2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 1 in 42.0 ms (longest 42.0), workers 0 in 0.0 ms (longest 0.0), other 0 in 0.0 ms (longest 0.0); drawing threads' waits 1 in 42.0 ms (longest 42.0); translations 2 in 15.0 ms (longest 8.0) (cache 0 found, 2 missed, 2 written), 0 in 0.0 ms (longest 0.0) of them outside a make; driver: with a blob 0 in 0.0 ms (longest 0.0), compiled 1 in 27.0 ms (longest 27.0); blob reads 1 in 0.1 ms (longest 0.1); new blobs 1 in 1.0 ms (longest 1.0)",
+                '2026-12-06T10:01:04.000000Z  INFO porto_e21probe: e21: a pipeline made in play kind="graphics" who="drawing" translations=2 cache_found=0 cache_missed=2',
+                "2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 1 in 42.0 ms (longest 42.0), workers 0 in 0.0 ms (longest 0.0), other 0 in 0.0 ms (longest 0.0); drawing threads' waits 1 in 42.0 ms (longest 42.0); translations 2 in 15.0 ms (longest 8.0) (cache 0 found, 2 missed, 2 written), 0 of them outside a make; driver: with a blob 0 in 0.0 ms (longest 0.0), compiled 1 in 27.0 ms (longest 27.0); blob reads 1 in 0.1 ms (longest 0.1); new blobs 1; draws skipped for a pipeline being made (async world pipelines) 0 (draws skipped since the hold: 0)",
             ],
         )
         r_make = sr.analyze_log(str(log_make), t_from="10:01:00", t_to="10:01:15")
@@ -236,6 +243,22 @@ class TestSummarizeRun(unittest.TestCase):
         self.assertEqual(r_make.e21_makes, 1)
         self.assertEqual(r_make.e21_translations, 2)
         self.assertEqual(r_make.pipelines_made, 1)
+
+        # Real 5 s summary line alone (no per-make lines): verifies R_E21_5S matches lib.rs:260-264 directly
+        log_5s_only = self._write_run(
+            "e21_5s_only",
+            fps=25.0,
+            extra_lines=[
+                "2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play",
+                "2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 2 in 37.7 ms (longest 24.1), workers 1 in 12.0 ms (longest 12.0), other 0 in 0.0 ms (longest 0.0); drawing threads' waits 2 in 37.8 ms (longest 24.2); translations 3 in 15.0 ms (longest 8.0) (cache 1 found, 2 missed, 2 written), 1 of them outside a make; driver: with a blob 3 in 18.6 ms (longest 14.7), compiled 0 in 0.0 ms (longest 0.0); blob reads 3 in 18.7 ms (longest 9.4); new blobs 0; draws skipped for a pipeline being made (async world pipelines) 0 (draws skipped since the hold: 0)",
+            ],
+        )
+        r_5s = sr.analyze_log(str(log_5s_only), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r_5s.warm)
+        self.assertEqual(r_5s.e21_makes, 3)
+        self.assertEqual(r_5s.e21_translations, 3)
+        self.assertEqual(r_5s.e21_probe_count, 4)
+        self.assertEqual(r_5s.pipelines_made, 3)
 
         # Loose translation outside a make inside the window -> not-warm
         log_out = self._write_run(
@@ -398,6 +421,132 @@ class TestSummarizeRun(unittest.TestCase):
         data = json.loads(jbuf.getvalue())
         self.assertAlmostEqual(data["off"]["fps"], 20.0, places=1)
         self.assertAlmostEqual(data["on"]["fps"], 20.4, places=1)
+
+    def test_upscaler_valid_fsr_4k_context(self) -> None:
+        log = self._write_run(
+            "fsr_ok",
+            fps=25.0,
+            env_lines=["LARP_UPSCALER=fsr", "LARP_RESOLUTION=3840x2160"],
+            extra_lines=[
+                '2026-12-06T10:00:10.000000Z  INFO larp_gpu::dlss: upscaler: the title made its FidelityFX context upscaler="FSR" flags=0x29 hdr=true depth_inverted=true auto_exposure=true max_render=1920x1080 max_upscale=3840x2160'
+            ],
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertTrue(r.upscaler_valid)
+        self.assertEqual(r.asked_upscaler, "FSR")
+        self.assertEqual(r.asked_resolution, "3840x2160")
+        self.assertEqual(r.active_upscaler, "FSR")
+        self.assertEqual(r.max_render, "1920x1080")
+        self.assertEqual(r.max_upscale, "3840x2160")
+        self.assertEqual(r.warnings, [])
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--markdown", f"{log}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Upscaler context: fsr_ok=FSR(1920x1080->3840x2160)", out)
+        self.assertNotIn("MISMATCH", out)
+
+    def test_upscaler_silent_taa2_fallback_warns(self) -> None:
+        log = self._write_run(
+            "fsr_fallback",
+            fps=25.0,
+            env_lines=["LARP_UPSCALER=fsr", "LARP_RESOLUTION=3840x2160"],
+            extra_lines=[
+                "dlss           FSR not there: LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)"
+            ],
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r.upscaler_valid)
+        self.assertEqual(r.asked_upscaler, "FSR")
+        self.assertIsNone(r.active_upscaler)
+        self.assertTrue(
+            any("silent fallback" in w and "LARP_FSR_PATH unset" in w for w in r.warnings),
+            r.warnings,
+        )
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(["--markdown", f"{log}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Warnings:", out)
+        self.assertIn("silent fallback", out)
+        self.assertIn("[MISMATCH]", out)
+
+    def test_upscaler_provider_and_resolution_mismatch_warns(self) -> None:
+        log = self._write_run(
+            "fsr_wrong",
+            fps=25.0,
+            env_lines=["LARP_UPSCALER=2", "LARP_RESOLUTION=3840x2160"],
+            extra_lines=[
+                '2026-12-06T10:00:10.000000Z  INFO larp_gpu::dlss: upscaler: the title made its FidelityFX context upscaler="DLSS" flags=0x29 hdr=true depth_inverted=true auto_exposure=true max_render=1280x720 max_upscale=1920x1080'
+            ],
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertFalse(r.upscaler_valid)
+        self.assertEqual(r.asked_upscaler, "FSR")
+        self.assertEqual(r.active_upscaler, "DLSS")
+        self.assertTrue(any("requested FSR" in w and "used DLSS" in w for w in r.warnings), r.warnings)
+        self.assertTrue(any("LARP_RESOLUTION=3840x2160" in w and "max_upscale=1920x1080" in w for w in r.warnings), r.warnings)
+
+        jbuf = io.StringIO()
+        with redirect_stdout(jbuf):
+            rc = sr.main(["--json", f"{log}@10:01:00-10:01:15"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(jbuf.getvalue())
+        self.assertFalse(parsed[0]["upscaler_valid"])
+        self.assertEqual(parsed[0]["active_upscaler"], "DLSS")
+
+    def test_ab_report_leaves_out_upscaler_mismatch_runs(self) -> None:
+        fsr_env = ["LARP_UPSCALER=fsr", "LARP_RESOLUTION=3840x2160"]
+        fsr_ctx = [
+            '2026-12-06T10:00:10.000000Z  INFO larp_gpu::dlss: upscaler: the title made its FidelityFX context upscaler="FSR" flags=0x29 hdr=true depth_inverted=true auto_exposure=true max_render=1920x1088 max_upscale=3840x2160'
+        ]
+        off = [self._write_run(f"off{i}", fps=20.0, env_lines=fsr_env, extra_lines=fsr_ctx) for i in (1, 2, 3)]
+        on = [self._write_run(f"on{i}", fps=20.4, env_lines=fsr_env, extra_lines=fsr_ctx) for i in (1, 2, 3)]
+        # Warm, but larp fell back to the title's own TAA2: a faster run that must not reach the median.
+        on_taa2 = self._write_run(
+            "on_taa2",
+            fps=40.0,
+            longest_ms=300.0,
+            env_lines=fsr_env,
+            extra_lines=["dlss           FSR not there: the FidelityFX runtime offers no upscaler on this device"],
+        )
+        runs = [sr.analyze_log(str(p), t_from="10:01:00", t_to="10:01:15") for p in on + [on_taa2]]
+        arm = sr.summarize_arm(runs)
+        self.assertEqual(arm["total_runs"], 4)
+        self.assertEqual(arm["warm_runs"], 3)
+        self.assertEqual(arm["upscaler_mismatch_runs"], 1)
+        self.assertAlmostEqual(arm["fps"], 20.4, places=1)
+        self.assertLess(arm["worst_ms"], 100.0)  # the TAA2 run's 300 ms frame is not the arm's
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = sr.main(
+                ["--ab", "--markdown", "--off"]
+                + [f"{p}@10:01:00-10:01:15" for p in off]
+                + ["--on"]
+                + [f"{p}@10:01:00-10:01:15" for p in on + [on_taa2]]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("| Warm runs / total | 3/3 | 3/4 |", out)
+        self.assertIn("| Upscaler-mismatch runs (left out) | 0 | 1 |", out)
+        self.assertIn("upscaler-mismatch", out)
+        self.assertIn("noise", out)  # +2% on the three valid runs; the TAA2 run would have made it a gain
+
+    def test_upscaler_off_emits_no_mismatch_warning(self) -> None:
+        log = self._write_run(
+            "upscaler_off",
+            fps=25.0,
+            env_lines=["LARP_UPSCALER=off", "LARP_RESOLUTION=3840x2160"],
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertTrue(r.upscaler_valid)
+        self.assertEqual(r.asked_upscaler, "OWN")
+        self.assertEqual(r.warnings, [])
 
 
 if __name__ == "__main__":

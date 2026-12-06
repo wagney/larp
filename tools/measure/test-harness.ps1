@@ -94,6 +94,13 @@ try {
     $sceneVars = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.VariablePath.UserPath -ieq 'scene' }, $true))
     Check 'auto-run.ps1: reads $Scene once into $sceneName and never assigns [string]$scene' ($sceneVars.Count -eq 2 -and $arText -match '\$sceneName = \$Scene' -and $arText -match '\$sceneAt = \(Get-Date\)\.ToUniversalTime\(\)') "count=$($sceneVars.Count)"
     Check 'auto-run.ps1: never wraps $heldKeys in @()' ($arText -notmatch '@\(\$heldKeys\)')
+    $upscalerCheck = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Assert-ControlUpscalerReady' }, $true))
+    $adminCheck = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and $a.GetCommandName() -eq 'Test-RunningAsAdmin' }, $true))
+    Check 'auto-run.ps1: checks FSR DLL readiness and Administrator status before Enter-MachineTurn' (
+        $upscalerCheck.Count -ge 1 -and $adminCheck.Count -ge 1 -and $takes.Count -ge 1 -and
+        $upscalerCheck[0].Extent.StartOffset -lt $takes[0].Extent.StartOffset -and
+        $adminCheck[0].Extent.StartOffset -lt $takes[0].Extent.StartOffset
+    )
 
     # --- 3. Stop-LaunchedGame & Test-ExeRenamed ---------------------------------------------------------------
     $pwsh = (Get-Process -Id $PID).Path
@@ -128,10 +135,37 @@ try {
     Check 'config: resolves logs, LockDir, data, WorkDir, LARP_EXE' ($c.LogsDir -eq (Join-Path $tmp 'logs') -and $c.LockDir -eq (Join-Path $tmp 'bin') -and $c.DataDir -eq 'X:\data\7952987A' -and (Get-LauncherExe $bat) -eq 'X:\b\larp.exe')
 
     $wsCfg = Join-Path $tmp 'ws\harness.psd1'
-    Set-Content $wsCfg -Encoding utf8 -Value "@{ LogsDir = 'Y:\logs'; LockDir = 'Y:\shared-bin'; CacheDir = 'Y:\cache'; DataDir = 'Y:\data\7952987A'; RestoreSave = 'Y:\saves\s'; Binary = 'Y:\bin\larp.exe'; Game = 'Y:\g\game.exe' }"
+    Set-Content $wsCfg -Encoding utf8 -Value "@{ LogsDir = 'Y:\logs'; LockDir = 'Y:\shared-bin'; CacheDir = 'Y:\cache'; DataDir = 'Y:\data\7952987A'; RestoreSave = 'Y:\saves\s'; Binary = 'Y:\bin\larp.exe'; Game = 'Y:\g\game.exe'; FsrPath = 'Y:\bin\fsr'; DlssPath = 'Y:\bin\dlss' }"
     $c = Get-HarnessConfig -Bat $bat -ScriptRoot $scripts
-    Check 'config: harness.psd1 supports CacheDir, DataDir, and explicit shared LockDir' ($c.LogsDir -eq 'Y:\logs' -and $c.LockDir -eq 'Y:\shared-bin' -and $c.CacheDir -eq 'Y:\cache' -and $c.DataDir -eq 'Y:\data\7952987A' -and $c.Binary -eq 'Y:\bin\larp.exe')
+    Check 'config: harness.psd1 supports CacheDir, DataDir, FsrPath, DlssPath, and explicit shared LockDir' ($c.LogsDir -eq 'Y:\logs' -and $c.LockDir -eq 'Y:\shared-bin' -and $c.CacheDir -eq 'Y:\cache' -and $c.DataDir -eq 'Y:\data\7952987A' -and $c.Binary -eq 'Y:\bin\larp.exe' -and $c.FsrPath -eq 'Y:\bin\fsr' -and $c.DlssPath -eq 'Y:\bin\dlss')
     Remove-Item $wsCfg
+
+    Check 'Test-RunningAsAdmin: honors injectable override' ((Test-RunningAsAdmin $true) -and (-not (Test-RunningAsAdmin $false)))
+    Check 'Resolve-EffectiveUpscaler: defaults to fsr and parses numeric and named overrides' (
+        (Resolve-EffectiveUpscaler '') -eq 'fsr' -and
+        (Resolve-EffectiveUpscaler 'LARP_E21_PROBE=1') -eq 'fsr' -and
+        (Resolve-EffectiveUpscaler 'LARP_UPSCALER=2') -eq 'fsr' -and
+        (Resolve-EffectiveUpscaler 'LARP_UPSCALER=off') -eq 'off' -and
+        (Resolve-EffectiveUpscaler 'LARP_UPSCALER=0') -eq 'off' -and
+        (Resolve-EffectiveUpscaler 'LARP_UPSCALER=dlss') -eq 'dlss' -and
+        (Resolve-EffectiveUpscaler 'LARP_UPSCALER=1') -eq 'dlss' -and
+        (Resolve-EffectiveUpscaler 'LARP_UPSCALER=3') -eq 'dittosr'
+    )
+    $fakeFsrDir = Join-Path $tmp 'fake-fsr'
+    $emptyFsrDir = Join-Path $tmp 'empty-fsr'
+    New-Item -ItemType Directory -Force -Path $fakeFsrDir, $emptyFsrDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $fakeFsrDir 'amd_fidelityfx_loader_dx12.dll'), 'stub', [System.Text.UTF8Encoding]::new($false))
+    $fsrUnsetErr = ''
+    try { [void](Assert-ControlUpscalerReady '' '') } catch { $fsrUnsetErr = "$_" }
+    $fsrMissingDllErr = ''
+    try { [void](Assert-ControlUpscalerReady '' $emptyFsrDir) } catch { $fsrMissingDllErr = "$_" }
+    Check 'Assert-ControlUpscalerReady: refuses unset/missing FSR DLL, accepts valid DLL or non-FSR override' (
+        $fsrUnsetErr -match 'amd_fidelityfx_loader_dx12\.dll' -and
+        $fsrMissingDllErr -match 'amd_fidelityfx_loader_dx12\.dll' -and
+        (Assert-ControlUpscalerReady '' $fakeFsrDir) -eq 'fsr' -and
+        (Assert-ControlUpscalerReady 'LARP_UPSCALER=off' '') -eq 'off' -and
+        (Assert-ControlUpscalerReady 'LARP_UPSCALER=dlss' '') -eq 'dlss'
+    ) "$fsrUnsetErr | $fsrMissingDllErr"
 
     Check 'Resolve-LarpDataRoot: strips 8-hex title folder and leaves root intact' ((Resolve-LarpDataRoot 'X:\larp-bench\data\7952987A') -eq 'X:\larp-bench\data' -and (Resolve-LarpDataRoot 'X:\larp-bench\data') -eq 'X:\larp-bench\data')
     $fakeLad = 'C:\Users\example\AppData\Local'
@@ -226,13 +260,23 @@ try {
 
     $wE21Play = Measure-WarmWindow -FromUtc '10:01:00' -ToUtc '10:01:15' -LogLines @(
         '2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play',
-        '2026-12-06T10:01:04.000000Z  INFO porto_e21probe: kind="graphics" who="drawing" translations=2 cache_found=0 cache_missed=2 e21: a pipeline made in play',
-        '2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 1 in 42.0 ms (longest 42.0), workers 0 in 0.0 ms (longest 0.0), other 0 in 0.0 ms (longest 0.0); drawing threads'' waits 1 in 42.0 ms (longest 42.0); translations 2 in 15.0 ms (longest 8.0) (cache 0 found, 2 missed, 2 written), 0 in 0.0 ms (longest 0.0) of them outside a make; driver: with a blob 0 in 0.0 ms (longest 0.0), compiled 1 in 27.0 ms (longest 27.0); blob reads 1 in 0.1 ms (longest 0.1); new blobs 1 in 1.0 ms (longest 1.0)'
+        '2026-12-06T10:01:04.000000Z  INFO porto_e21probe: e21: a pipeline made in play kind="graphics" who="drawing" translations=2 cache_found=0 cache_missed=2',
+        '2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 1 in 42.0 ms (longest 42.0), workers 0 in 0.0 ms (longest 0.0), other 0 in 0.0 ms (longest 0.0); drawing threads'' waits 1 in 42.0 ms (longest 42.0); translations 2 in 15.0 ms (longest 8.0) (cache 0 found, 2 missed, 2 written), 0 of them outside a make; driver: with a blob 0 in 0.0 ms (longest 0.0), compiled 1 in 27.0 ms (longest 27.0); blob reads 1 in 0.1 ms (longest 0.1); new blobs 1; draws skipped for a pipeline being made (async world pipelines) 0 (draws skipped since the hold: 0)'
     )
     Check 'Measure-WarmWindow: PR #15 E21 make + 5s line does not double-count and marks not-warm' (
         (-not $wE21Play.IsWarm) -and $wE21Play.E21Makes -eq 1 -and $wE21Play.E21Translations -eq 2 -and
         $wE21Play.PipelinesMade -eq 1 -and $wE21Play.LedgerCache -eq 'cold'
     )
+
+    $wE21FiveSecOnly = Measure-WarmWindow -FromUtc '10:01:00' -ToUtc '10:01:15' -LogLines @(
+        '2026-12-06T10:00:01.000000Z  INFO porto_e21probe: e21 probe (LARP_E21_PROBE=1): counts the pipelines and translations made, a line per make in play',
+        '2026-12-06T10:01:05.000000Z  INFO porto_e21probe: e21: the last 5 s: makes: drawing threads 2 in 37.7 ms (longest 24.1), workers 1 in 12.0 ms (longest 12.0), other 0 in 0.0 ms (longest 0.0); drawing threads'' waits 2 in 37.8 ms (longest 24.2); translations 3 in 15.0 ms (longest 8.0) (cache 1 found, 2 missed, 2 written), 1 of them outside a make; driver: with a blob 3 in 18.6 ms (longest 14.7), compiled 0 in 0.0 ms (longest 0.0); blob reads 3 in 18.7 ms (longest 9.4); new blobs 0; draws skipped for a pipeline being made (async world pipelines) 0 (draws skipped since the hold: 0)'
+    )
+    Check 'Measure-WarmWindow: real porto-e21probe 5 s line alone parses makes, translations, and outside count' (
+        (-not $wE21FiveSecOnly.IsWarm) -and $wE21FiveSecOnly.E21Makes -eq 3 -and
+        $wE21FiveSecOnly.E21Translations -eq 3 -and $wE21FiveSecOnly.E21Outside -eq 1 -and
+        $wE21FiveSecOnly.E21ProbeCount -eq 4 -and $wE21FiveSecOnly.PipelinesMade -eq 3
+    ) ($wE21FiveSecOnly | ConvertTo-Json -Compress)
 
     # --- 5. ADR 0040 scenes, Shift key, larp_gpu::host draw series, dry checkpoints ---------------------------
     $kShift = Get-SceneKey 'Shift'
@@ -320,18 +364,21 @@ try {
     # --- 6. control.cmd dry run with stand-in executables -----------------------------------------------------
     $cmdLogs = Join-Path $tmp 'cmd-logs'
     $saved = @{}
-    foreach ($k in 'HARNESS_BINARY', 'HARNESS_GAME', 'HARNESS_LOGS', 'HARNESS_CACHE_DIR', 'HARNESS_DATA_DIR', 'HARNESS_WORKDIR', 'HARNESS_SHADER_REPLACE', 'HARNESS_SHA', 'HARNESS_SWITCHES', 'HARNESS_CONSOLE', 'HARNESS_NOTE', 'LARP_BIN_DIR', 'LARP_SHADER_DIR', 'LARP_DLSS_PATH', 'LARP_FSR_PATH', 'LARP_M99_STALE') {
+    foreach ($k in 'HARNESS_BINARY', 'HARNESS_GAME', 'HARNESS_LOGS', 'HARNESS_CACHE_DIR', 'HARNESS_DATA_DIR', 'HARNESS_WORKDIR', 'HARNESS_SHADER_REPLACE', 'HARNESS_FSR_PATH', 'HARNESS_DLSS_PATH', 'HARNESS_SHA', 'HARNESS_SWITCHES', 'HARNESS_CONSOLE', 'HARNESS_NOTE', 'LARP_BIN_DIR', 'LARP_SHADER_DIR', 'LARP_DLSS_PATH', 'LARP_FSR_PATH', 'LARP_M99_STALE') {
         $saved[$k] = [Environment]::GetEnvironmentVariable($k)
     }
     try {
         $stand = Join-Path $env:SystemRoot 'System32\whoami.exe'
+        $exit0 = Join-Path $tmp 'exit0.cmd'
+        Set-Content -LiteralPath $exit0 -Encoding ascii -Value "@echo off`r`nexit /b 0"
         $exit7 = Join-Path $tmp 'exit7.cmd'
         Set-Content -LiteralPath $exit7 -Encoding ascii -Value "@echo off`r`necho fake-exit-7`r`nexit /b 7"
         $env:HARNESS_BINARY = $stand; $env:HARNESS_GAME = $stand; $env:HARNESS_LOGS = $cmdLogs; $env:HARNESS_WORKDIR = $tmp
         $env:HARNESS_CACHE_DIR = 'X:\bench-cache'; $env:HARNESS_DATA_DIR = 'X:\bench-data'
+        $env:HARNESS_FSR_PATH = ''; $env:HARNESS_DLSS_PATH = ''
         $env:HARNESS_SHA = 'c19ab54'; $env:HARNESS_NOTE = 'unit-test'; $env:HARNESS_CONSOLE = ''; $env:HARNESS_SWITCHES = ''
         $env:LARP_BIN_DIR = 'X:\bin'; $env:LARP_SHADER_DIR = 'X:\nonexistent-shader-dir'
-        $env:LARP_DLSS_PATH = 'X:\bin\dlss'; $env:LARP_FSR_PATH = 'X:\bin\fsr'; $env:LARP_M99_STALE = '1'
+        $env:LARP_DLSS_PATH = 'X:\bin\dlss'; $env:LARP_FSR_PATH = $fakeFsrDir; $env:LARP_M99_STALE = '1'
         & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
         $env:HARNESS_SWITCHES = 'LARP_M25_TIMINGS=1;LARP_V16_OPT=on'
         & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
@@ -341,7 +388,7 @@ try {
         & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
         $rcExit7 = $LASTEXITCODE
 
-        # Negative guards: refuse missing HARNESS_CACHE_DIR, missing HARNESS_DATA_DIR, or %LOCALAPPDATA% paths
+        # Negative guards: refuse missing HARNESS_CACHE_DIR, missing HARNESS_DATA_DIR, %LOCALAPPDATA% paths, or missing FSR DLL
         $env:HARNESS_BINARY = $stand
         $env:HARNESS_CACHE_DIR = ''
         $missingCacheOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
@@ -357,10 +404,25 @@ try {
         $env:HARNESS_DATA_DIR = Join-Path $env:LOCALAPPDATA 'larp\data'
         $ladDataOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
         $rcLadData = $LASTEXITCODE
+        $env:HARNESS_DATA_DIR = 'X:\bench-data'
+        $env:LARP_FSR_PATH = ''; $env:HARNESS_FSR_PATH = ''
+        $missingFsrUnsetOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
+        $rcMissingFsrUnset = $LASTEXITCODE
+        $env:HARNESS_FSR_PATH = $emptyFsrDir
+        $missingFsrDllOut = & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-String
+        $rcMissingFsrDll = $LASTEXITCODE
+        $env:HARNESS_BINARY = $exit0
+        $env:HARNESS_FSR_PATH = ''; $env:HARNESS_SWITCHES = 'LARP_UPSCALER=off'
+        & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
+        $rcUpscalerOff = $LASTEXITCODE
+        $env:HARNESS_SWITCHES = ''; $env:HARNESS_FSR_PATH = $fakeFsrDir; $env:HARNESS_DLSS_PATH = 'X:\override\dlss'
+        & cmd.exe /c ('"{0}" < NUL' -f (Join-Path $PSScriptRoot 'control.cmd')) 2>&1 | Out-Null
+        $rcHarnessFsrOverride = $LASTEXITCODE
 
         $h1 = Get-Content (Join-Path $cmdLogs 'log01.txt') -ErrorAction SilentlyContinue
         $h2 = Get-Content (Join-Path $cmdLogs 'log02.txt') -ErrorAction SilentlyContinue
         $h3 = Get-Content (Join-Path $cmdLogs 'log03.txt') -ErrorAction SilentlyContinue
+        $h6 = Get-Content (Join-Path $cmdLogs 'log06.txt') -ErrorAction SilentlyContinue
         Check 'control.cmd: pins full measurement env (FG=off, FSR, 0.5, 4K, 60 fps, en, explicit cache/data)' (
             $h1 -contains 'Git       : control@c19ab54' -and
             $h1 -contains 'Console   : series-x' -and
@@ -377,7 +439,7 @@ try {
         Check 'control.cmd: preserves LARP_BIN_DIR + DLSS/FSR paths and clears nonexistent LARP_SHADER_DIR + stale vars' (
             $h1 -contains 'LARP_BIN_DIR=X:\bin' -and
             $h1 -contains 'LARP_DLSS_PATH=X:\bin\dlss' -and
-            $h1 -contains 'LARP_FSR_PATH=X:\bin\fsr' -and
+            $h1 -contains "LARP_FSR_PATH=$fakeFsrDir" -and
             -not ($h1 -contains 'LARP_SHADER_DIR=X:\nonexistent-shader-dir') -and
             -not ($h1 -contains 'LARP_M99_STALE=1')
         ) ($h1 -join "`n")
@@ -386,6 +448,12 @@ try {
         Check 'control.cmd: preserves exact child exit code across Tee-Object' ($rcExit7 -eq 7) "got $rcExit7"
         Check 'control.cmd: refuses missing HARNESS_CACHE_DIR or HARNESS_DATA_DIR' ($rcMissingCache -ne 0 -and $missingCacheOut -match 'HARNESS_CACHE_DIR' -and $rcMissingData -ne 0 -and $missingDataOut -match 'HARNESS_DATA_DIR') "$rcMissingCache/$rcMissingData"
         Check 'control.cmd: refuses HARNESS_CACHE_DIR and HARNESS_DATA_DIR under %LOCALAPPDATA%' ($rcLadCache -ne 0 -and $ladCacheOut -match 'LOCALAPPDATA' -and $rcLadData -ne 0 -and $ladDataOut -match 'LOCALAPPDATA') "cache=$rcLadCache data=$rcLadData"
+        Check 'control.cmd: refuses missing FSR DLL when LARP_UPSCALER=fsr, allows LARP_UPSCALER=off, honors HARNESS_FSR_PATH/DLSS_PATH' (
+            $rcMissingFsrUnset -ne 0 -and $missingFsrUnsetOut -match 'amd_fidelityfx_loader_dx12\.dll' -and
+            $rcMissingFsrDll -ne 0 -and $missingFsrDllOut -match 'amd_fidelityfx_loader_dx12\.dll' -and
+            $rcUpscalerOff -eq 0 -and $rcHarnessFsrOverride -eq 0 -and
+            $h6 -contains "LARP_FSR_PATH=$fakeFsrDir" -and $h6 -contains 'LARP_DLSS_PATH=X:\override\dlss'
+        ) "unset=$rcMissingFsrUnset dll=$rcMissingFsrDll off=$rcUpscalerOff ov=$rcHarnessFsrOverride"
     } finally {
         foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
     }
@@ -440,18 +508,22 @@ try {
     Check 'contact-sheet: generates non-empty JPEG from periodic PNGs' ($LASTEXITCODE -eq 0 -and (Test-Path $sheetFile) -and (Get-Item $sheetFile).Length -gt 1000 -and $csOut -match '6 of 6 captures') $csOut
 
     # --- 10. auto-run.ps1, ab-run.ps1, smoke-pr.ps1 pre-flight & -DryRun tests --------------------------------
+    $isoLogs = Join-Path $tmp 'isolated-logs'
+    New-Item -ItemType Directory -Force -Path $isoLogs | Out-Null
     $isolated = Join-Path $tmp 'isolated.psd1'
-    Set-Content $isolated -Encoding utf8 -Value ("@{{ LogsDir = '{0}'; LockDir = '{1}' }}" -f (Join-Path $tmp 'logs'), (Join-Path $tmp 'bin'))
+    Set-Content $isolated -Encoding utf8 -Value ("@{{ LogsDir = '{0}'; LockDir = '{1}' }}" -f $isoLogs, (Join-Path $tmp 'bin'))
     $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -LoadTimeoutSec 1 2>&1 | Out-String
     Check 'auto-run: missing Binary/Game stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'Binary')
     $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -DataDir 'X:\data\7952987A' -LoadTimeoutSec 1 2>&1 | Out-String
-    Check 'auto-run: missing CacheDir stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'CacheDir') $out
+    Check 'auto-run: missing CacheDir stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'requires an explicit CacheDir') $out
     $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -CacheDir 'X:\cache' -LoadTimeoutSec 1 2>&1 | Out-String
-    Check 'auto-run: missing DataDir stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'DataDir') $out
+    Check 'auto-run: missing DataDir stops before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'requires an explicit DataDir') $out
     $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -CacheDir (Join-Path $env:LOCALAPPDATA 'larp\cache') -DataDir 'X:\data\7952987A' -LoadTimeoutSec 1 2>&1 | Out-String
     Check 'auto-run: refuses CacheDir under %LOCALAPPDATA% before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'LOCALAPPDATA') $out
     $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -CacheDir 'X:\cache' -DataDir (Join-Path $env:LOCALAPPDATA 'larp\data\7952987A') -LoadTimeoutSec 1 2>&1 | Out-String
     Check 'auto-run: refuses DataDir under %LOCALAPPDATA% before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'LOCALAPPDATA') $out
+    $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Binary 'X:\b\larp.exe' -Game 'X:\g\title.exe' -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -FsrPath $emptyFsrDir -LoadTimeoutSec 1 2>&1 | Out-String
+    Check 'auto-run: refuses missing FSR DLL before taking lock' ($LASTEXITCODE -ne 0 -and $out -match 'amd_fidelityfx_loader_dx12\.dll') $out
     $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -NotARealFlag 'x' 2>&1 | Out-String
     Check 'auto-run: rejects unknown parameter via [CmdletBinding()]' ($LASTEXITCODE -ne 0 -and $out -match 'NotARealFlag')
     $out = & $pwsh -NoProfile -File $autoRunPath -Config $isolated -Bat (Join-Path $PSScriptRoot 'control.cmd') -Scene 'no-such-scene' 2>&1 | Out-String
@@ -460,8 +532,8 @@ try {
     $abPath = Join-Path $PSScriptRoot 'ab-run.ps1'
     $abText = Get-Content -Raw -LiteralPath $abPath
     Check 'ab-run: rejects exited-early runs via Test-RunResultAccepted and surfaces failed slots' ($abText -match 'Test-RunResultAccepted' -and $abText -match 'exited-early' -and $abText -match 'Rejected / failed slots')
-    $abDry = & $pwsh -NoProfile -File $abPath -Config $isolated -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -Task 'v16' -Switch 'LARP_V16_OPT=1' -Scene 'street' -DryRun 2>&1 | Out-String
-    Check 'ab-run: -DryRun validates interleaved 3x300s ABBA schedule and shows CacheDir/DataDir' ($LASTEXITCODE -eq 0 -and $abDry -match 'Batch task : ab-v16' -and $abDry -match 'CacheDir   : X:\\cache' -and $abDry -match 'off, on, on, off, off, on' -and $abDry -match '3x300 s') $abDry
+    $abDry = & $pwsh -NoProfile -File $abPath -Config $isolated -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -FsrPath 'X:\fsr' -Task 'v16' -Switch 'LARP_V16_OPT=1' -Scene 'street' -DryRun 2>&1 | Out-String
+    Check 'ab-run: -DryRun validates interleaved 3x300s ABBA schedule and shows CacheDir/DataDir/FsrPath' ($LASTEXITCODE -eq 0 -and $abDry -match 'Batch task : ab-v16' -and $abDry -match 'CacheDir   : X:\\cache' -and $abDry -match 'FsrPath    : X:\\fsr' -and $abDry -match 'off, on, on, off, off, on' -and $abDry -match '3x300 s') $abDry
     $abBase = & $pwsh -NoProfile -File $abPath -Config $isolated -Task 'm26-balcony' -BaselineOnly -Scene 'balcony' -DryRun 2>&1 | Out-String
     Check 'ab-run: -BaselineOnly -DryRun works for single-arm balcony battery' ($LASTEXITCODE -eq 0 -and $abBase -match 'Scene      : balcony' -and $abBase -match 'off, off, off') $abBase
     $abShort = & $pwsh -NoProfile -File $abPath -Config $isolated -Task 'v16' -Switch 'LARP_V16_OPT=1' -Runs 1 -DryRun 2>&1 | Out-String
@@ -470,8 +542,8 @@ try {
     $smokePath = Join-Path $PSScriptRoot 'smoke-pr.ps1'
     $smokeText = Get-Content -Raw -LiteralPath $smokePath
     Check 'smoke-pr: checks Test-RunResultAccepted, prints Exited early, and fails on early exit' ($smokeText -match 'Test-RunResultAccepted' -and $smokeText -match 'Exited early:' -and $smokeText -match 'smoke run FAILED: game exited early')
-    $smPass = & $pwsh -NoProfile -File $smokePath -Config $isolated -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -Task 'm25' -Switches 'LARP_M25_TIMINGS=1' -SmokeKind 'pass-through' -CheckInert -DryRun 2>&1 | Out-String
-    Check 'smoke-pr: pass-through -DryRun sizes to 120 s / 18 s / 8 tiles and shows CacheDir' ($LASTEXITCODE -eq 0 -and $smPass -match 'CacheDir    : X:\\cache' -and $smPass -match '120 s, shots every 18 s' -and $smPass -match '8 tiles') $smPass
+    $smPass = & $pwsh -NoProfile -File $smokePath -Config $isolated -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -FsrPath 'X:\fsr' -Task 'm25' -Switches 'LARP_M25_TIMINGS=1' -SmokeKind 'pass-through' -CheckInert -DryRun 2>&1 | Out-String
+    Check 'smoke-pr: pass-through -DryRun sizes to 120 s / 18 s / 8 tiles and shows CacheDir/FsrPath' ($LASTEXITCODE -eq 0 -and $smPass -match 'CacheDir    : X:\\cache' -and $smPass -match 'FsrPath     : X:\\fsr' -and $smPass -match '120 s, shots every 18 s' -and $smPass -match '8 tiles') $smPass
     $smGpu = & $pwsh -NoProfile -File $smokePath -Config $isolated -Task 'v21c' -Switches 'LARP_V21C_COMPUTE=1' -SmokeKind 'gpu-state' -MetricPattern 'v21c:' -DryRun 2>&1 | Out-String
     Check 'smoke-pr: gpu-state -DryRun sizes to 300 s / 15 s / 6 tiles' ($LASTEXITCODE -eq 0 -and $smGpu -match '300 s, shots every 15 s' -and $smGpu -match '6 tiles') $smGpu
 

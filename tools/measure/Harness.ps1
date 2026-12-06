@@ -23,6 +23,8 @@
         Game          = 'X:\games\title\game_scarlett_master.exe'  # user's own copy of the title
         # WorkDir     = 'X:\larp-bench\runtime'                 # working folder with larp runtime/shaders; default: repo root
         # ShaderReplaceDir = 'X:\larp-bench\bin\shader-replace' # compiled .dxil/.views/.interface folder
+        # FsrPath     = 'X:\larp-bench\bin\fsr'                 # required for LARP_UPSCALER=fsr (folder with amd_fidelityfx_loader_dx12.dll)
+        # DlssPath    = 'X:\larp-bench\bin\dlss'                # optional (LARP_DLSS_PATH)
         # DefaultCondition = 'clean'                            # ONLY machine A sets stream-*; everyone else uses clean
     }
 #>
@@ -65,7 +67,7 @@ function ConvertFrom-ArmOptions([string]$ArmOptions, [string[]]$ArmNames, [int]$
     return $byArm
 }
 
-$script:Keys = @('LogsDir', 'LockDir', 'CacheDir', 'DataDir', 'RestoreSave', 'SavesKeep', 'ScenesDir', 'Binary', 'Game', 'WorkDir', 'ShaderReplaceDir')
+$script:Keys = @('LogsDir', 'LockDir', 'CacheDir', 'DataDir', 'RestoreSave', 'SavesKeep', 'ScenesDir', 'Binary', 'Game', 'WorkDir', 'ShaderReplaceDir', 'FsrPath', 'DlssPath')
 
 <#
   Locate the machine's harness.psd1: -Config, else $env:HARNESS_CONFIG, else the first harness.psd1
@@ -101,6 +103,7 @@ function Get-HarnessConfig {
         [string]$Config = '', [string]$Bat = '', [string]$LogsDir = '', [string]$LockDir = '',
         [string]$CacheDir = '', [string]$DataDir = '', [string]$RestoreSave = '', [string]$SavesKeep = '', [string]$ScenesDir = '',
         [string]$Binary = '', [string]$Game = '', [string]$WorkDir = '', [string]$ShaderReplaceDir = '',
+        [string]$FsrPath = '', [string]$DlssPath = '',
         [string]$ScriptRoot = $PSScriptRoot
     )
     $path = Find-HarnessConfig $Config $ScriptRoot
@@ -378,7 +381,7 @@ function Measure-WarmWindow {
                 $e21TransEv++
             }
         }
-        if ($l -match 'T(\d\d:\d\d:\d\d)\.\d+Z.*e21: the last 5 s: makes: drawing threads (\d+) in [^,]+, workers (\d+) in [^,]+, other (\d+) in [^;]+;.*?translations (\d+) in [^)]+\),\s*(\d+) in ') {
+        if ($l -match 'T(\d\d:\d\d:\d\d)\.\d+Z.*e21: the last 5 s: makes: drawing threads (\d+) in [^,]+, workers (\d+) in [^,]+, other (\d+) in [^;]+;.*?translations (\d+) in [^;]+\(cache \d+ found, \d+ missed, \d+ written\),\s*(\d+)(?:\s+in\s+[^;]+?)?\s+of them outside a make') {
             $e21Active = $true
             if (Test-UtcClockInWindow $Matches[1] $FromUtc $ToUtc) {
                 $e21Makes5s += [int]$Matches[2] + [int]$Matches[3] + [int]$Matches[4]
@@ -426,6 +429,61 @@ function Measure-WarmWindow {
         ShaderMisses    = $miss
         CountersDesc    = ($counterParts -join ' + ')
     }
+}
+
+# True when the current process token holds the local Administrators role (AGENTS.md rule 5).
+# -Override injects a deterministic boolean in unit tests.
+function Test-RunningAsAdmin([nullable[bool]]$Override = $null) {
+    if ($null -ne $Override) { return [bool]$Override }
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $pr = New-Object Security.Principal.WindowsPrincipal($id)
+        return $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+# Effective LARP_UPSCALER value for a control.cmd run (default 'fsr'), applying any LARP_UPSCALER=...
+# override inside $Switches. Matches crates/larp-hle/src/settings.rs:219-226 and
+# crates/larp-game/src/settings.rs:281 ('0'/'off', '1'/'dlss', '2'/'fsr', '3'/'dittosr').
+function Resolve-EffectiveUpscaler([string]$Switches = '') {
+    $val = 'fsr'
+    foreach ($entry in @($Switches -split ';')) {
+        if ($entry -match '^\s*(?i)LARP_UPSCALER=(.*)$') {
+            $val = $Matches[1].Trim().ToLowerInvariant()
+        }
+    }
+    switch ($val) {
+        '0' { 'off' }
+        '1' { 'dlss' }
+        '2' { 'fsr' }
+        '3' { 'dittosr' }
+        default { $val }
+    }
+}
+
+# Pre-flight check that the FSR FidelityFX loader DLL exists before launching control.cmd with
+# LARP_UPSCALER=fsr (crates/larp-gpu/src/ffx.rs:372-376). Without it larp silently falls back to
+# the title's own TAA2 upscaler (crates/larp-gpu/src/dlss.rs:128-137).
+function Assert-ControlUpscalerReady([string]$Switches = '', [string]$FsrPath = '') {
+    $upscaler = Resolve-EffectiveUpscaler $Switches
+    if ($upscaler -ne 'fsr') { return $upscaler }
+
+    $effectiveFsr = $FsrPath.Trim()
+    foreach ($entry in @($Switches -split ';')) {
+        if ($entry -match '^\s*(?i)LARP_FSR_PATH=(.*)$') {
+            $effectiveFsr = $Matches[1].Trim()
+        }
+    }
+    if (-not $effectiveFsr) {
+        throw "control launcher pins LARP_UPSCALER=fsr, which requires LARP_FSR_PATH (the folder containing amd_fidelityfx_loader_dx12.dll, see crates/larp-gpu/src/ffx.rs:374): set FsrPath in harness.psd1, pass -FsrPath, or set LARP_FSR_PATH in the environment"
+    }
+    $dll = Join-Path $effectiveFsr 'amd_fidelityfx_loader_dx12.dll'
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+        throw "control launcher pins LARP_UPSCALER=fsr, but amd_fidelityfx_loader_dx12.dll was not found at '$dll' (without it larp silently falls back to the title's own TAA2 upscaler; see crates/larp-gpu/src/ffx.rs:374)"
+    }
+    return $upscaler
 }
 
 # Pinned settings.ini matching M26 Measurement Rules (Series X, 4K, FSR performance 0.5, 60 fps cap,
