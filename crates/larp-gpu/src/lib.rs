@@ -123,6 +123,7 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+pub mod v21b; // porto: V21b's image comparator (LARP_V21B_COMPARE), moesuito-dev/porto#620.
 mod vmcalls;
 mod watch;
 pub mod wcheap;
