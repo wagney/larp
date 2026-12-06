@@ -105,6 +105,7 @@ git diff --name-status origin/upstream-nvidia origin/upstream-amd
 | `AGENTS.md`, `CONTRIBUTING.md` | Only if upstream adds files with these names. | Keep ours. Move upstream's text to a section or to `docs/fork/upstream-<name>.md`. |
 | `Cargo.lock` | Only once our own crates (`crates/porto-*`) join the workspace. | Take upstream's file, then `cargo check --workspace` (without `--locked`) to re-add our packages, and commit the result. |
 | Any upstream file with a hook into our code | The lines around the hook. | Keep upstream's code; re-apply the hook call. |
+| `apps/larp/src/run.rs`, `crates/larp-hle/src/modules/mod.rs`, `crates/larp-hle/src/modules/xmem.rs` (`LARP_LOW_ROOM_MB`) | The lines around the `// porto: low room` lines: the `hold()` call after `wait_for_previous()`, the module declaration, and in `XMemVirtualAlloc` the `VirtualAlloc2` call made a `place` closure with `recover` after it. | Keep upstream's code; re-apply each `// porto: low room` line (`git grep "porto: low room"`). |
 | `crates/larp-gpu/Cargo.toml` | One `porto-fgpace` path dependency, under a `# porto:` comment (V22). | Keep upstream's file; re-add the dependency line. |
 | `crates/larp-gpu/src/dlssfg.rs` | V22's `// porto:` lines: one in `present()` after the interval's update, one block before the first generated frame is shown, one in `Presenting::show()` after the present, two in `pacer()`'s timed wait. | Keep upstream's code; re-apply the `// porto:` lines (they call `porto_fgpace`). |
 

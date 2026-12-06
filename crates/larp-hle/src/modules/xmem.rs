@@ -136,7 +136,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut place = || unsafe { // porto: low room, placed again on a failure (larp#3)
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -151,6 +151,8 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut at = place(); // porto: low room (larp#3)
+    if at.is_null() && constrained { at = super::low_room::recover(highest, size, flags, &mut place); } // porto: low room (larp#3)
     if base.is_null() {
         tracing::debug!(
             size,
