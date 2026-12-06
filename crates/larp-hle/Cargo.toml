@@ -21,6 +21,17 @@ tracing.workspace = true
 larp-tracy.workspace = true
 # porto: V16 texture and streaming stats
 porto-v16 = { path = "../porto-v16" }
+# File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

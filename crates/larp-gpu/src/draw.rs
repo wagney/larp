@@ -971,6 +971,11 @@ impl State {
     }
 }
 
+/// A table slot index. `tablefill::INDEX` is the complete index field in
+/// an entry, so the byte-slot lists need no wider integer.
+type TableSlot = u16;
+const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
+
 /// A view table's list of host view slots ([`State::table_lists`]): a word
 /// per slot of the table, the slot its entry's record names
 /// ([`State::list_entry`]) for an entry its layout names and the null slot
@@ -1067,7 +1072,7 @@ struct Built {
     /// ([`bytes_word`]): a stage whose program takes one as a slot alone
     /// reads a view of them at it, in a list of its own
     /// ([`State::stage_lists`]).
-    bytes: Vec<u32>,
+    bytes: Vec<TableSlot>,
     /// Where its words lie: the scratch chunk (its buffer, as a number) and
     /// the byte offset there.
     chunk: usize,
@@ -1083,7 +1088,7 @@ struct Built {
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
-    before_bytes: Vec<u32>,
+    before_bytes: Vec<TableSlot>,
     /// During the bind that built the list from the list before: the
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
@@ -3538,7 +3543,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::shadow::find(a, 1).map(|s| bias_in(&s, a))
+                crate::descriptor::host::find_in_list(a, 1).map(|s| bias_in(&s, a))
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -3827,6 +3832,10 @@ impl State {
         // One sample of the switches for the whole bind (the operation's,
         // inside one that sampled them, [`State::mode_pinned`]).
         let mode = if self.mode_pinned { self.mode } else { self.sample_modes() };
+        // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
+        // to this list while binding this draw/dispatch (zero TLS traffic when off).
+        let _memo = crate::descriptor::host::copy_memo()
+            .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -4277,7 +4286,7 @@ impl State {
     ) -> Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
-            let s = crate::shadow::find(a, 1)?;
+            let s = crate::descriptor::host::find_in_list(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
                 once!("root UAV: of a buffer whose host copy shaders cannot write");
@@ -5924,10 +5933,10 @@ impl State {
                             .iter()
                             .filter(|&&k| {
                                 let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                                (table_plan.every_slot || slot) && reads.has(k)
+                                (table_plan.every_slot || slot) && reads.has(u32::from(k))
                             })
                             .filter_map(|&k| {
-                                Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))
+                                Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))
                             }),
                     );
                 }
@@ -5938,9 +5947,9 @@ impl State {
                     .iter()
                     .filter(|&&k| {
                         let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                        (table_plan.every_slot || slot) && reads.has(k)
+                        (table_plan.every_slot || slot) && reads.has(u32::from(k))
                     })
-                    .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+                    .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                     .collect()
             };
             let built = self.built_ref(compute, at);
@@ -6234,6 +6243,7 @@ impl State {
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
+                let slot = k as TableSlot;
                 // The entry of the list before, as that build left it: in
                 // `before` once exchanged, else (in place) where it is.
                 let prev_entry = if in_place {
@@ -6276,7 +6286,7 @@ impl State {
                 let was_bytes = if in_place {
                     prev_entry & IS_BYTES != 0
                 } else {
-                    let was = from_before && built.before_bytes.get(next_bytes) == Some(&k);
+                    let was = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                     next_bytes += usize::from(was);
                     was
                 };
@@ -6317,7 +6327,7 @@ impl State {
                         }
                         // (In place, `bytes` holds it already.)
                         if was_bytes && !in_place {
-                            built.bytes.push(k);
+                            built.bytes.push(slot);
                         }
                         carried += 1;
                         continue;
@@ -6341,7 +6351,7 @@ impl State {
                 let (entry, is_bytes) = match found_bytes {
                     Some(word) => {
                         if !in_place {
-                            built.bytes.push(k);
+                            built.bytes.push(slot);
                         }
                         (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
                     }
@@ -6380,7 +6390,7 @@ impl State {
             if bytes_moved {
                 // In the entries' order, as a build pushes them.
                 built.bytes.clear();
-                let bytes = built.entries.iter().filter(|&&e| e & IS_BYTES != 0).map(|&e| e & tablefill::INDEX);
+                let bytes = built.entries.iter().filter(|&&e| e & IS_BYTES != 0).map(|&e| (e & tablefill::INDEX) as TableSlot);
                 built.bytes.extend(bytes);
             }
             if !fast_from_before {
@@ -6424,7 +6434,7 @@ impl State {
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&k) {
+                if built.bytes.contains(&(k as TableSlot)) {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
