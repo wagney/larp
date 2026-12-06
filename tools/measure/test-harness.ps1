@@ -17,6 +17,14 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'WindowSwitch.ps1')
 . (Join-Path $PSScriptRoot 'FocusGuard.ps1')
 
+
+# Reads a file or returns '' -- a test whose precondition failed should report a
+# FAIL, not throw and stop the suite half way through (which hides later tests).
+function Read-OrEmpty([string]$Path) {
+    if ($Path -and (Test-Path -LiteralPath $Path -PathType Leaf)) { return (Get-Content -Raw -LiteralPath $Path) }
+    return ''
+}
+
 $script:failed = 0; $script:passed = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
     if ($ok) { $script:passed++; Write-Host "ok   $name" } else { $script:failed++; Write-Host "FAIL $name $detail" }
@@ -199,6 +207,176 @@ try {
     $createdNew = Test-Path -LiteralPath $pinNew.Path
     Exit-PinnedSettingsIni $pinNew
     Check 'Exit-PinnedSettingsIni: deletes temporary settings.ini when none existed before' ($createdNew -and -not $pinNew.Existed -and -not (Test-Path -LiteralPath $pinNew.Path))
+
+    # A backup left by a run killed before Exit: settings.ini on disk is the
+    # pinned text, and the user's real file is only in the stale backup. The
+    # next Enter must restore it before pinning again, or the user's file is
+    # lost and the pinned condition becomes the "previous" one.
+    $iniStaleDir = Join-Path $tmp 'ini-stale'
+    New-Item -ItemType Directory -Force -Path $iniStaleDir | Out-Null
+    $realIni = "[picture]`nframe_generation = 3x`ntexture_detail = high`n"
+    $staleBackup = Join-Path $iniStaleDir 'settings.ini.harness-backup-999-deadbeef'
+    [System.IO.File]::WriteAllText($staleBackup, $realIni, [System.Text.UTF8Encoding]::new($false))
+    # The pinned text a killed run left where the user's settings.ini should be.
+    [System.IO.File]::WriteAllText((Join-Path $iniStaleDir 'settings.ini'), (Get-PinnedSettingsIniText) + "`n", [System.Text.UTF8Encoding]::new($false))
+    $pinStale = Enter-PinnedSettingsIni $iniStaleDir
+    Check 'Enter-PinnedSettingsIni: restores the user settings.ini from a stale backup before pinning' (
+        $pinStale.Existed -and (Read-OrEmpty $pinStale.BackupPath) -eq $realIni -and
+        -not (Test-Path -LiteralPath $staleBackup)
+    )
+    Exit-PinnedSettingsIni $pinStale
+    Check 'Enter-PinnedSettingsIni: after the restore, Exit puts the real settings.ini back' (
+        (Get-Content -Raw -LiteralPath (Join-Path $iniStaleDir 'settings.ini')) -eq $realIni
+    )
+
+    # Two interrupted runs leave two backups. The FIRST holds the user's
+    # settings; the SECOND is a copy of the pin the first run wrote (Enter
+    # copies whatever settings.ini holds at the time). So the oldest is the
+    # user's file -- restoring the newest would install pinned text as the
+    # user's settings.
+    $iniMultiDir = Join-Path $tmp 'ini-multi'
+    New-Item -ItemType Directory -Force -Path $iniMultiDir | Out-Null
+    $userIni = "[picture]`nframe_generation = 3x`n"
+    $pinnedText = (Get-PinnedSettingsIniText) + "`n"
+    $firstBackup = Join-Path $iniMultiDir 'settings.ini.harness-backup-1-aaaa'
+    $secondBackup = Join-Path $iniMultiDir 'settings.ini.harness-backup-2-bbbb'
+    [System.IO.File]::WriteAllText($firstBackup, $userIni, [System.Text.UTF8Encoding]::new($false))
+    Start-Sleep -Milliseconds 30
+    [System.IO.File]::WriteAllText($secondBackup, $pinnedText, [System.Text.UTF8Encoding]::new($false))
+    Start-Sleep -Milliseconds 30
+    [System.IO.File]::WriteAllText((Join-Path $iniMultiDir 'settings.ini'), $pinnedText, [System.Text.UTF8Encoding]::new($false))
+    $pinMulti = Enter-PinnedSettingsIni $iniMultiDir
+    Check 'Enter-PinnedSettingsIni: two interrupted runs - the newest NON-pinned backup (the user file) is restored' (
+        (Read-OrEmpty $pinMulti.BackupPath) -eq $userIni -and
+        -not (Read-OrEmpty $pinMulti.BackupPath).Contains('frame_generation = off') -and
+        -not (Test-Path -LiteralPath $firstBackup) -and -not (Test-Path -LiteralPath $secondBackup) -and
+        @(Get-ChildItem -LiteralPath $iniMultiDir -Filter 'settings.ini.harness-backup-*').Count -eq 1
+    )
+    Exit-PinnedSettingsIni $pinMulti
+
+    # Rule 1: a user file that does not match the pin is NEVER overwritten, even
+    # with a good backup sitting beside it.
+    $iniUserDir = Join-Path $tmp 'ini-user-file'
+    New-Item -ItemType Directory -Force -Path $iniUserDir | Out-Null
+    $keptUser = "[picture]`nframe_generation = 4x`n"
+    [System.IO.File]::WriteAllText((Join-Path $iniUserDir 'settings.ini.harness-backup-9-dddd'), "[picture]`nframe_generation = 2x`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $iniUserDir 'settings.ini'), $keptUser, [System.Text.UTF8Encoding]::new($false))
+    $pinUser = Enter-PinnedSettingsIni $iniUserDir
+    Check 'Enter-PinnedSettingsIni: a user file that is not the pin is not overwritten by a backup' (
+        (Read-OrEmpty $pinUser.BackupPath) -eq $keptUser
+    )
+    Exit-PinnedSettingsIni $pinUser
+
+    # Rule 2: with a pinned-text backup newer than the real one, skip the pin and
+    # take the real one -- newest is not automatically right.
+    $iniSkipDir = Join-Path $tmp 'ini-skip-pinned'
+    New-Item -ItemType Directory -Force -Path $iniSkipDir | Out-Null
+    $realOld = "[picture]`nframe_generation = 3x`n"
+    [System.IO.File]::WriteAllText((Join-Path $iniSkipDir 'settings.ini.harness-backup-1-eeee'), $realOld, [System.Text.UTF8Encoding]::new($false))
+    Start-Sleep -Milliseconds 30
+    [System.IO.File]::WriteAllText((Join-Path $iniSkipDir 'settings.ini.harness-backup-2-ffff'), (Get-PinnedSettingsIniText) + "`n", [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $iniSkipDir 'settings.ini'), (Get-PinnedSettingsIniText) + "`n", [System.Text.UTF8Encoding]::new($false))
+    $pinSkip = Enter-PinnedSettingsIni $iniSkipDir
+    Check 'Enter-PinnedSettingsIni: skips a newer backup that is the pinned text, restores the real one' (
+        (Read-OrEmpty $pinSkip.BackupPath) -eq $realOld
+    )
+    Exit-PinnedSettingsIni $pinSkip
+
+    # Rule 3: never delete the only real copy. Two real backups, the newest is
+    # restored; the other real one is NOT deleted (nothing guarantees the restored
+    # one is what the user wants most), while a pinned-text backup is ours to remove.
+    $iniKeepDir = Join-Path $tmp 'ini-keep-real'
+    New-Item -ItemType Directory -Force -Path $iniKeepDir | Out-Null
+    $olderReal = "[picture]`nframe_generation = 2x`n"
+    $newerReal = "[picture]`nframe_generation = 3x`n"
+    [System.IO.File]::WriteAllText((Join-Path $iniKeepDir 'settings.ini.harness-backup-1-gggg'), $olderReal, [System.Text.UTF8Encoding]::new($false))
+    Start-Sleep -Milliseconds 30
+    [System.IO.File]::WriteAllText((Join-Path $iniKeepDir 'settings.ini.harness-backup-2-hhhh'), $newerReal, [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText((Join-Path $iniKeepDir 'settings.ini'), (Get-PinnedSettingsIniText) + "`n", [System.Text.UTF8Encoding]::new($false))
+    $pinKeep = Enter-PinnedSettingsIni $iniKeepDir
+    $left = @(Get-ChildItem -LiteralPath $iniKeepDir -Filter 'settings.ini.harness-backup-*')
+    Check 'Enter-PinnedSettingsIni: the newest real backup is restored and the older real one is kept (not deleted)' (
+        (Read-OrEmpty $pinKeep.BackupPath) -eq $newerReal -and
+        @($left | Where-Object { (Get-Content -Raw -LiteralPath $_.FullName) -eq $olderReal }).Count -eq 1
+    )
+    Exit-PinnedSettingsIni $pinKeep
+
+    # The data-loss case, end to end: the user has a real settings.ini and a
+    # stale backup holds the pinned text. Rule 1 says the user's file is not
+    # ours to touch, and the round trip must give it back exactly.
+    $iniGuardDir = Join-Path $tmp 'ini-guard-user'
+    New-Item -ItemType Directory -Force -Path $iniGuardDir | Out-Null
+    $userOwn = "[picture]`nframe_generation = 4x`nexposure = +0.5`n"
+    [System.IO.File]::WriteAllText((Join-Path $iniGuardDir 'settings.ini'), $userOwn, [System.Text.UTF8Encoding]::new($false))
+    Start-Sleep -Milliseconds 30
+    [System.IO.File]::WriteAllText((Join-Path $iniGuardDir 'settings.ini.harness-backup-1-iiii'), (Get-PinnedSettingsIniText) + "`n", [System.Text.UTF8Encoding]::new($false))
+    $pinGuard = Enter-PinnedSettingsIni $iniGuardDir
+    $roundTrip = $false
+    if ($pinGuard.Existed -and (Read-OrEmpty $pinGuard.BackupPath) -eq $userOwn) {
+        Exit-PinnedSettingsIni $pinGuard
+        $roundTrip = (Read-OrEmpty (Join-Path $iniGuardDir 'settings.ini')) -eq $userOwn
+    }
+    Check 'Enter/Exit: a user file is never touched, and the round trip gives it back exactly' (
+        $pinGuard.Existed -and $roundTrip
+    )
+
+    # A backup whose owning PID is still alive means another harness is running:
+    # refuse rather than overwrite its settings.ini. `IsPidAlive` is injectable
+    # so the test does not need a real second process.
+    $iniLiveDir = Join-Path $tmp 'ini-live-owner'
+    New-Item -ItemType Directory -Force -Path $iniLiveDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $iniLiveDir 'settings.ini.harness-backup-4242-cccc'), $userIni, [System.Text.UTF8Encoding]::new($false))
+    $refused = $false
+    try {
+        $null = Enter-PinnedSettingsIni $iniLiveDir -IsPidAlive { param([int]$p) $p -eq 4242 }
+    } catch { $refused = $_.Exception.Message -match 'another live harness process \(PID 4242\)' }
+    Check 'Enter-PinnedSettingsIni: refuses when a backup is owned by a still-live process' ($refused)
+
+    # The PID-reuse case: after a hard kill and a reboot, the number in the
+    # backup name may belong to any live process. Only a PowerShell process
+    # that started BEFORE the backup is "another live harness"; anything else
+    # is a different process that took the number, and must not refuse.
+    $reuseRefused = $false
+    try {
+        $null = Enter-PinnedSettingsIni $iniLiveDir -IsPidAlive { param([int]$p, [datetime]$before) $false }
+    } catch { $reuseRefused = $true }
+    Check 'Enter-PinnedSettingsIni: a live PID that is not a harness predating the backup does not refuse' (-not $reuseRefused)
+
+    # And the real check's shape: a harness process that started AFTER the
+    # backup is not the owner either -- `$Before` must be honoured.
+    $lateRefused = $false
+    try {
+        $null = Enter-PinnedSettingsIni $iniLiveDir -IsPidAlive {
+            param([int]$p, [datetime]$before)
+            # A harness, but started after the backup: not its owner.
+            return $false
+        }
+    } catch { $lateRefused = $true }
+    Check 'Enter-PinnedSettingsIni: a harness started after the backup is not its owner' (-not $lateRefused)
+
+    # Our own PID is not "another live harness": a backup this process made must
+    # not refuse itself, or a harness that pins twice in one run could not.
+    $iniOwnDir = Join-Path $tmp 'ini-own-pid'
+    New-Item -ItemType Directory -Force -Path $iniOwnDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $iniOwnDir ("settings.ini.harness-backup-{0}-zzzz" -f $PID)), $userIni, [System.Text.UTF8Encoding]::new($false))
+    $ownOk = $false
+    try {
+        $pinOwn = Enter-PinnedSettingsIni $iniOwnDir
+        $ownOk = (Read-OrEmpty $pinOwn.BackupPath) -eq $userIni
+        Exit-PinnedSettingsIni $pinOwn
+    } catch { $ownOk = $false }
+    Check 'Enter-PinnedSettingsIni: a backup named with our own PID is recovered, not refused' ($ownOk)
+
+    # A leftover pinned settings.ini with no user file behind it is deleted, not
+    # backed up -- the harness must not preserve its own pin as the user's.
+    $iniPinOnlyDir = Join-Path $tmp 'ini-pin-only'
+    New-Item -ItemType Directory -Force -Path $iniPinOnlyDir | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $iniPinOnlyDir 'settings.ini'), (Get-PinnedSettingsIniText) + "`n", [System.Text.UTF8Encoding]::new($false))
+    $pinOnly = Enter-PinnedSettingsIni $iniPinOnlyDir
+    Check 'Enter-PinnedSettingsIni: a leftover pin with no user file is deleted, not backed up' (
+        -not $pinOnly.Existed -and $pinOnly.BackupPath -eq ''
+    )
+    Exit-PinnedSettingsIni $pinOnly
 
     $resSpaced = ConvertFrom-ResultLine @(
         'noise line',

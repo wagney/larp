@@ -512,10 +512,114 @@ function Get-PinnedSettingsIniText {
     ) -join "`n"
 }
 
-function Enter-PinnedSettingsIni([string]$DataDir) {
+# The first line of the pinned text: it identifies a settings.ini this harness
+# wrote, so a leftover from a killed run is recognised instead of backed up as
+# if it were the user's own file.
+$script:PinnedSettingsHeader = '; Pinned by tools/measure/auto-run.ps1 for reproducible larp measurements (M26).'
+
+function Enter-PinnedSettingsIni([string]$DataDir, [scriptblock]$IsPidAlive = $null) {
     if (-not $DataDir) { throw 'Enter-PinnedSettingsIni requires a non-empty DataDir' }
     if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Force -Path $DataDir | Out-Null }
+    if (-not $IsPidAlive) {
+        # Alive means "a harness that predates the backup", not "some process has
+        # this PID". Windows reuses PIDs within seconds of a reboot, so after a
+        # hard kill (device removed, power cut) the leftover `...-backup-7312-...`
+        # may name a svchost or a browser, and a bare Get-Process check would
+        # throw "another live harness" on every run from then on -- the user's
+        # settings stuck in the backup for ever, the exact failure this restore
+        # exists to prevent.
+        $IsPidAlive = {
+            param([int]$TargetPid, [datetime]$Before)
+            $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+            if (-not $proc) { return $false }
+            # A harness is a PowerShell process; anything else with the PID is a
+            # different process that took the number after ours died.
+            if ($proc.ProcessName -notin @('pwsh', 'powershell')) { return $false }
+            # And it has to have started before the backup it is said to own.
+            try { return ($proc.StartTime.ToUniversalTime() -lt $Before) } catch { return $false }
+        }
+    }
     $path = Join-Path $DataDir 'settings.ini'
+
+    # A backup left by a run killed before Exit (a crash, a Stop-Process, the
+    # harness's own timeout). The rule, in three parts:
+    #
+    #  1. RESTORE ONLY WHEN settings.ini IS MISSING OR IS EXACTLY THE PINNED TEXT.
+    #     A whole-file compare, not the header: the user may legitimately have a
+    #     file that starts with our header (they kept one), and a user file is
+    #     never ours to overwrite.
+    #  2. RESTORE FROM THE NEWEST BACKUP THAT IS NOT THE PINNED TEXT. Newest,
+    #     because each interrupted run adds one and the latest is the closest to
+    #     what the user had; skipping pinned-text backups, because a later run
+    #     backs up the pin an earlier one left.
+    #  3. NEVER DELETE THE ONLY REAL COPY. Backups are removed only after a real
+    #     (non-pinned) file sits at settings.ini, and a backup holding the pinned
+    #     text is ours, so it may go; a backup with real content is kept unless a
+    #     real file is already restored from it.
+    #
+    # A live owner PID still refuses first: the name carries the PID that made
+    # it, so a live one means another harness is running.
+    $pinnedText = (Get-PinnedSettingsIniText) + "`n"
+    $read = {
+        param($f)
+        try { [System.IO.File]::ReadAllText($f) } catch { '' }
+    }
+    $isPinned = { param($f) ((& $read $f) -eq $pinnedText) }
+
+    $stale = @(Get-ChildItem -LiteralPath $DataDir -Filter 'settings.ini.harness-backup-*' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc, Name -Descending)
+    if ($stale.Count -gt 0) {
+        foreach ($b in $stale) {
+            if ($b.Name -match '^settings\.ini\.harness-backup-(\d+)-') {
+                $ownerPid = [int]$Matches[1]
+                if ($ownerPid -ne $PID -and (& $IsPidAlive $ownerPid $b.CreationTimeUtc)) {
+                    throw "another live harness process (PID $ownerPid) holds settings.ini backup '$($b.FullName)': refusing to overwrite settings.ini"
+                }
+            }
+        }
+        # Rule 1: only when missing, or exactly the pinned text.
+        $currentIsOurs = (-not (Test-Path -LiteralPath $path -PathType Leaf)) -or (& $isPinned $path)
+        if ($currentIsOurs) {
+            # Rule 2: the newest backup that is NOT the pinned text.
+            $candidate = $stale | Where-Object { -not (& $isPinned $_.FullName) } | Select-Object -First 1
+            if ($candidate) {
+                Copy-Item -LiteralPath $candidate.FullName -Destination $path -Force
+                # Rule 3: backups are ours to remove only once a real file is in
+                # place; a backup holding real content is kept if the restore did
+                # not use it (it is the only copy of something).
+                foreach ($b in $stale) {
+                    if ((& $isPinned $b.FullName) -or $b.FullName -eq $candidate.FullName) {
+                        Remove-Item -LiteralPath $b.FullName -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                Write-Host ("settings.ini recovered from an interrupted run's backup ({0})" -f $candidate.Name)
+            } else {
+                Write-Host "settings.ini: stale backups exist but all hold the pinned text; nothing real to restore"
+            }
+        } else {
+            Write-Host "settings.ini: left as it is (a file we did not pin); stale backups kept"
+        }
+    }
+
+    # A leftover pinned settings.ini with no user file behind it: deleted, not
+    # backed up, so the harness does not preserve its own pin as the user's.
+    #
+    # This path assumes the queue: two harnesses never run at once
+    # (`machine-turn.ps1`), so a pinned file with no backup beside it is a dead
+    # run's. If that ever stops holding, a live run could lose its pin to this
+    # delete -- defence in depth would be to name the owner inside the pinned
+    # text, which cannot be done here without breaking the whole-file compares
+    # that the restore rule depends on.
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $first = ''
+        $sr = [System.IO.StreamReader]::new($path)
+        try { $first = ($sr.ReadLine() ?? '').Trim() } finally { $sr.Dispose() }
+        if ($first -eq $script:PinnedSettingsHeader) {
+            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+            Write-Host "settings.ini: removed a leftover pinned file from an interrupted run (no user file behind it)"
+        }
+    }
+
     $existed = Test-Path -LiteralPath $path -PathType Leaf
     $backupPath = ''
     if ($existed) {
