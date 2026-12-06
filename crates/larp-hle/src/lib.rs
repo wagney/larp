@@ -38,6 +38,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod vehicle;
+pub mod v21d; // porto: V21d's probe hook (LARP_V21D_PROBE), moesuito-dev/porto#621.
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

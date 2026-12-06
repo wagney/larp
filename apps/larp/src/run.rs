@@ -249,6 +249,8 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::v21d::install(image.base()) }; // porto: V21d probe hook (LARP_V21D_PROBE, off)
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
