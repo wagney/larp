@@ -138,6 +138,9 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             return false;
         }
         let code = context.Rip as *const u8;
+        // porto: #597, with LARP_AMD_ONLY_COPY=1 the forms below decode a copy that never faults.
+        let copy = porto_codecopy::on().then(|| porto_codecopy::Code::at(context.Rip as usize));
+        let code = copy.as_ref().map_or(code, porto_codecopy::Code::as_ptr); // porto: #597
         match code.cast::<[u8; 3]>().read_unaligned() {
             [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
             [0x0f, 0x01, 0xfa] => {}
@@ -169,6 +172,10 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
+                }
+                // porto: #597, an extrq/insertq the copy cut short is not emulated.
+                if copy.as_ref().is_some_and(porto_codecopy::Code::cuts_sse4a) {
+                    return false;
                 }
                 let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;

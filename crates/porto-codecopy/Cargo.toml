@@ -1,0 +1,19 @@
+[package]
+name = "porto-codecopy"
+description = "Porto (moesuito-dev/porto#597): a copy of a faulting instruction's bytes that never faults, for larp's crash handler (LARP_AMD_ONLY_COPY)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

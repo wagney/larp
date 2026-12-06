@@ -16,6 +16,8 @@ tracing.workspace = true
 larp-tracy.workspace = true
 blake3.workspace = true
 iced-x86.workspace = true
+# porto: #597's copy of a faulting instruction (LARP_AMD_ONLY_COPY), moesuito-dev/porto#597.
+porto-codecopy = { path = "../porto-codecopy" }
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
