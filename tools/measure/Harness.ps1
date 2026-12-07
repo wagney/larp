@@ -512,33 +512,27 @@ function Get-PinnedSettingsIniText {
     ) -join "`n"
 }
 
-# The first line of the pinned text: it identifies a settings.ini this harness
-# wrote, so a leftover from a killed run is recognised instead of backed up as
-# if it were the user's own file.
-$script:PinnedSettingsHeader = '; Pinned by tools/measure/auto-run.ps1 for reproducible larp measurements (M26).'
+# Alive means "a harness that predates the backup", not "some process has this
+# PID". Windows reuses PIDs within seconds of a reboot, so after a hard kill
+# (device removed, power cut) the leftover `...-backup-7312-...` may name a
+# svchost or a browser, and a bare Get-Process check would throw "another live
+# harness" on every run from then on -- the user's settings stuck in the backup
+# for ever, the exact failure the restore exists to prevent. Named rather than
+# inline so a test can call the real check instead of injecting one.
+function Test-BackupOwnerAlive([int]$TargetPid, [datetime]$Before) {
+    $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+    if (-not $proc) { return $false }
+    # A harness is a PowerShell process; anything else with the PID is a
+    # different process that took the number after ours died.
+    if ($proc.ProcessName -notin @('pwsh', 'powershell')) { return $false }
+    # And it has to have started before the backup it is said to own.
+    try { return ($proc.StartTime.ToUniversalTime() -lt $Before) } catch { return $false }
+}
 
 function Enter-PinnedSettingsIni([string]$DataDir, [scriptblock]$IsPidAlive = $null) {
     if (-not $DataDir) { throw 'Enter-PinnedSettingsIni requires a non-empty DataDir' }
     if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Force -Path $DataDir | Out-Null }
-    if (-not $IsPidAlive) {
-        # Alive means "a harness that predates the backup", not "some process has
-        # this PID". Windows reuses PIDs within seconds of a reboot, so after a
-        # hard kill (device removed, power cut) the leftover `...-backup-7312-...`
-        # may name a svchost or a browser, and a bare Get-Process check would
-        # throw "another live harness" on every run from then on -- the user's
-        # settings stuck in the backup for ever, the exact failure this restore
-        # exists to prevent.
-        $IsPidAlive = {
-            param([int]$TargetPid, [datetime]$Before)
-            $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
-            if (-not $proc) { return $false }
-            # A harness is a PowerShell process; anything else with the PID is a
-            # different process that took the number after ours died.
-            if ($proc.ProcessName -notin @('pwsh', 'powershell')) { return $false }
-            # And it has to have started before the backup it is said to own.
-            try { return ($proc.StartTime.ToUniversalTime() -lt $Before) } catch { return $false }
-        }
-    }
+    if (-not $IsPidAlive) { $IsPidAlive = ${function:Test-BackupOwnerAlive} }
     $path = Join-Path $DataDir 'settings.ini'
 
     # A backup left by a run killed before Exit (a crash, a Stop-Process, the
@@ -564,7 +558,11 @@ function Enter-PinnedSettingsIni([string]$DataDir, [scriptblock]$IsPidAlive = $n
         param($f)
         try { [System.IO.File]::ReadAllText($f) } catch { '' }
     }
-    $isPinned = { param($f) ((& $read $f) -eq $pinnedText) }
+    # `-ceq`, not `-eq`: PowerShell's `-eq` on strings ignores case, so a
+    # leftover file that differs from the pin only in letter case
+    # (`reflex = Off`) would count as ours and be deleted -- the same loss the
+    # whole-file compare exists to prevent, for a smaller class of edits.
+    $isPinned = { param($f) ((& $read $f) -ceq $pinnedText) }
 
     $stale = @(Get-ChildItem -LiteralPath $DataDir -Filter 'settings.ini.harness-backup-*' -File -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTimeUtc, Name -Descending)
@@ -610,14 +608,11 @@ function Enter-PinnedSettingsIni([string]$DataDir, [scriptblock]$IsPidAlive = $n
     # delete -- defence in depth would be to name the owner inside the pinned
     # text, which cannot be done here without breaking the whole-file compares
     # that the restore rule depends on.
-    if (Test-Path -LiteralPath $path -PathType Leaf) {
-        $first = ''
-        $sr = [System.IO.StreamReader]::new($path)
-        try { $first = ($sr.ReadLine() ?? '').Trim() } finally { $sr.Dispose() }
-        if ($first -eq $script:PinnedSettingsHeader) {
-            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-            Write-Host "settings.ini: removed a leftover pinned file from an interrupted run (no user file behind it)"
-        }
+    # The compare is the whole file, not the header line: a user who edits one
+    # value in a leftover pinned file keeps the header, and that edit is theirs.
+    if ((Test-Path -LiteralPath $path -PathType Leaf) -and (& $isPinned $path)) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        Write-Host "settings.ini: removed a leftover pinned file from an interrupted run (no user file behind it)"
     }
 
     $existed = Test-Path -LiteralPath $path -PathType Leaf

@@ -320,6 +320,34 @@ try {
         $pinGuard.Existed -and $roundTrip
     )
 
+    # A leftover pinned file the user edited, keeping the header line. The
+    # leftover check must compare the whole file: a header-line match deleted
+    # this before, losing the edit, and Exit then removed the pin too.
+    $iniEditedDir = Join-Path $tmp 'ini-edited-pinned'
+    New-Item -ItemType Directory -Force -Path $iniEditedDir | Out-Null
+    $edited = ((Get-PinnedSettingsIniText) + "`n") -replace 'language = en', 'language = pt-BR'
+    [System.IO.File]::WriteAllText((Join-Path $iniEditedDir 'settings.ini'), $edited, [System.Text.UTF8Encoding]::new($false))
+    $pinEdited = Enter-PinnedSettingsIni $iniEditedDir
+    $editedSurvived = ($pinEdited.Existed) -and (Read-OrEmpty $pinEdited.BackupPath) -eq $edited
+    Exit-PinnedSettingsIni $pinEdited
+    Check 'Enter/Exit: a pinned file with one value edited and the header kept survives both, edit intact' (
+        $editedSurvived -and (Read-OrEmpty (Join-Path $iniEditedDir 'settings.ini')) -eq $edited
+    )
+
+    # A case-only edit is not the pin either: PowerShell's `-eq` on strings
+    # ignores case, so the compare must be `-ceq` or this file is deleted as
+    # ours. `reflex = off` -> `reflex = Off` is the smallest real case.
+    $iniCaseDir = Join-Path $tmp 'ini-case-pinned'
+    New-Item -ItemType Directory -Force -Path $iniCaseDir | Out-Null
+    $caseEdited = ((Get-PinnedSettingsIniText) + "`n") -replace 'reflex = off', 'reflex = Off'
+    [System.IO.File]::WriteAllText((Join-Path $iniCaseDir 'settings.ini'), $caseEdited, [System.Text.UTF8Encoding]::new($false))
+    $pinCase = Enter-PinnedSettingsIni $iniCaseDir
+    $caseSurvived = ($pinCase.Existed) -and (Read-OrEmpty $pinCase.BackupPath) -ceq $caseEdited
+    Exit-PinnedSettingsIni $pinCase
+    Check 'Enter/Exit: a pinned file edited only in letter case survives too (the compare is byte-exact)' (
+        $caseSurvived -and (Read-OrEmpty (Join-Path $iniCaseDir 'settings.ini')) -ceq $caseEdited
+    )
+
     # A backup whose owning PID is still alive means another harness is running:
     # refuse rather than overwrite its settings.ini. `IsPidAlive` is injectable
     # so the test does not need a real second process.
@@ -353,6 +381,42 @@ try {
         }
     } catch { $lateRefused = $true }
     Check 'Enter-PinnedSettingsIni: a harness started after the backup is not its owner' (-not $lateRefused)
+
+    # The two above inject a predicate, so neither can fail even if the real
+    # check is wrong. These call the real one, Test-BackupOwnerAlive, with a
+    # live pwsh the test owns: alive when the backup post-dates its start, dead
+    # when the backup predates it.
+    $child = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 20' -PassThru
+    try {
+        Start-Sleep -Milliseconds 400
+        $start = (Get-Process -Id $child.Id).StartTime.ToUniversalTime()
+        Check 'Test-BackupOwnerAlive: a live pwsh that started before the backup is the owner' (
+            (Test-BackupOwnerAlive $child.Id $start.AddSeconds(5))
+        )
+        Check 'Test-BackupOwnerAlive: the same pwsh is not the owner of a backup older than itself' (
+            -not (Test-BackupOwnerAlive $child.Id $start.AddSeconds(-5))
+        )
+    } finally { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue }
+    $now = [datetime]::UtcNow
+    Check 'Test-BackupOwnerAlive: no process has this PID' (-not (Test-BackupOwnerAlive 999999 $now))
+
+    # End to end, with no injected predicate: the real default check is what
+    # has to refuse. A live child pwsh stands in for the other harness, and the
+    # backup is written after it starts, so the child really does predate it.
+    # Without this, every refusal test above could pass with the default check
+    # broken.
+    $iniE2eDir = Join-Path $tmp 'ini-live-e2e'
+    New-Item -ItemType Directory -Force -Path $iniE2eDir | Out-Null
+    $e2eChild = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 20' -PassThru
+    try {
+        Start-Sleep -Milliseconds 400
+        $e2eBackup = Join-Path $iniE2eDir ("settings.ini.harness-backup-{0}-e2e0" -f $e2eChild.Id)
+        [System.IO.File]::WriteAllText($e2eBackup, $userIni, [System.Text.UTF8Encoding]::new($false))
+        $e2eRefused = $false
+        try { $null = Enter-PinnedSettingsIni $iniE2eDir }
+        catch { $e2eRefused = $_.Exception.Message -match "another live harness process \(PID $($e2eChild.Id)\)" }
+        Check 'Enter-PinnedSettingsIni: the real default check refuses a live owner, end to end' ($e2eRefused)
+    } finally { Stop-Process -Id $e2eChild.Id -Force -ErrorAction SilentlyContinue }
 
     # Our own PID is not "another live harness": a backup this process made must
     # not refuse itself, or a harness that pins twice in one run could not.
