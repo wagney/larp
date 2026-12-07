@@ -4,7 +4,7 @@
 - **Task:** V21c (moesuito-dev/porto#616)
 - **Owner:** @NiceFeatures
 - **PR:** #49
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 Comma-separated test/measurement controls for `LARP_V21C_PASS=direct` (`crates/larp-gpu/src/v21c_direct.rs`):

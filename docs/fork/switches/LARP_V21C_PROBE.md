@@ -4,7 +4,7 @@
 - **Task:** V21c (moesuito-dev/porto#616)
 - **Owner:** @NiceFeatures
 - **PR:** #5
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 Counters only: the shape of the title's compute passes and the calls per frame (`crates/larp-gpu/src/v21c.rs`, the reader in `crates/larp-gpu/src/v21c_reader.rs`); it changes no drawn output.

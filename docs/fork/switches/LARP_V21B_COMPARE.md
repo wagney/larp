@@ -4,7 +4,7 @@
 - **Task:** V21b (moesuito-dev/porto#620)
 - **Owner:** @telleszin (building on #13 and #26 by @julianu37)
 - **PR:** #13, #26, #43, #55
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 Image comparator: a pass at each site (V5's compute dispatch `0x1469811`, V6's graphics draw `0x0110_9bff`) is run twice by larp's path and the two outputs compared byte for byte, with the deliberate-error controls (output, texel, constant).

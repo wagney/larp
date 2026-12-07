@@ -4,7 +4,7 @@
 - **Task:** V20 (moesuito-dev/porto#613)
 - **Owner:** @julianu37
 - **PR:** #28
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 Mip cap, block-compressed first: when the kept textures must give up room (the trim on a card over budget, `crates/larp-gpu/src/mips.rs`), drop a **block-compressed** one (BC1–BC7) before the least recently kept one. Off, the trim takes the least recently kept texture, block-compressed or not — exactly as before.

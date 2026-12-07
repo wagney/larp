@@ -4,7 +4,7 @@
 - **Task:** V21c (moesuito-dev/porto#616)
 - **Owner:** @NiceFeatures
 - **PR:** #49, and the real `lost` counter in the follow-up PR (porto#616)
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 Records the admitted V21c compute pass (`title+0x1469811`, `gfx_dispatch` with groups `[1, 1, 1]`) directly onto larp's `HostList` and `draw::State` (`crates/larp-gpu/src/v21c_direct.rs`, context reader in `crates/larp-gpu/src/v21c_reader.rs`, call-site hook in `apps/larp/src/v21c_hook.rs`).

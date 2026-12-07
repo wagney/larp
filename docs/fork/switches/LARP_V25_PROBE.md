@@ -4,7 +4,7 @@
 - **Task:** V25 (moesuito-dev/porto#658)
 - **Owner:** @LightzzN0C0DE
 - **PR:** #36
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 V25's step 1. It counts only, and what the title is told does not change. It counts whether, how often and with what values the title asks how much memory it uses (`XMemGetWorkingSetStatistics`). At each call it records:

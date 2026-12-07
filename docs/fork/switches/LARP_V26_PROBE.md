@@ -4,7 +4,7 @@
 - **Task:** V26 (moesuito-dev/porto#659)
 - **Owner:** @julianu37
 - **PR:** (this PR)
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 Step 1 of V26: times the title's "async" game-save submit **on the thread that called it** (`submit_async` → `Update::submit`, which writes every changed blob, `sync_all`s each and renames the new version before returning). Counts the submits, their median and max, the thread that ran them and any error; logs one line per submit that took at least 5 ms, and every 5 s a line of the counts. Changes nothing larp does, waits for nothing, writes no file.

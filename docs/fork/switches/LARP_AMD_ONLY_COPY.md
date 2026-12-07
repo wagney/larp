@@ -4,7 +4,7 @@
 - **Task:** bug fix, outside the task list (moesuito-dev/porto#597)
 - **Owner:** @GabrielAndrade419
 - **PR:** #21
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** yes (next start)
 
 The crash handler's `emulate_amd_only` (`crates/larp-loader/src/crash.rs`) decodes a copy of up to 32 bytes at `Rip` instead of reading `Rip` itself: the bytes in `Rip`'s page directly, any past it only through `ReadProcessMemory`, which reports an unmapped page instead of faulting. An `extrq`/`insertq` the copy cuts short is not emulated. Code in `crates/porto-codecopy`.

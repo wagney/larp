@@ -4,7 +4,7 @@
 - **Task:** V21d (moesuito-dev/porto#621)
 - **Owner:** @LightzzN0C0DE
 - **PR:** #22
-- **Expires:** M26 + 14 days
+- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
 - **Menu:** no
 
 Counters only, for the probe's stop rule at V6's draw call site (`+0x1109bff`, the full-screen draw of 3 vertices):
