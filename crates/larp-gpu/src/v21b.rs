@@ -201,6 +201,48 @@ impl SkipReason {
     }
 }
 
+/// Why one output of a capture was not read back (the capture goes on with
+/// its other outputs). Counted per run, so a pass whose output is skipped in
+/// both runs adds two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputSkip {
+    /// A multisampled texture, or a texture of buffer dimension.
+    Unsupported,
+    /// A zero footprint, or one over the per-output cap (4 MiB).
+    SizeCap,
+    /// Past the per-capture cap of outputs (8).
+    OverCap,
+    /// A UAV buffer whose address is not inside the host copy it resolved to.
+    NoCopy,
+}
+
+impl OutputSkip {
+    const ALL: [OutputSkip; 4] = [
+        OutputSkip::Unsupported,
+        OutputSkip::SizeCap,
+        OutputSkip::OverCap,
+        OutputSkip::NoCopy,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            OutputSkip::Unsupported => 0,
+            OutputSkip::SizeCap => 1,
+            OutputSkip::OverCap => 2,
+            OutputSkip::NoCopy => 3,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            OutputSkip::Unsupported => "unsupported",
+            OutputSkip::SizeCap => "size_cap",
+            OutputSkip::OverCap => "over_cap",
+            OutputSkip::NoCopy => "no_copy",
+        }
+    }
+}
+
 /// This site's counters, as atomics so `counted` takes no lock on the frame
 /// path (switch on only).
 struct Counters {
@@ -233,6 +275,15 @@ struct Counters {
     controls_caught: [AtomicU64; 3],
     /// Skip counts by [`SkipReason`], reported alongside `issued`/`compared`.
     skips: [AtomicU64; 5],
+    /// Output pairs compared inside the compared captures (a pass that writes
+    /// two UAVs adds two per capture), and those that differed, so a pass
+    /// whose second output is wrong shows it even though the capture already
+    /// counts as differing.
+    outputs: AtomicU64,
+    outputs_differing: AtomicU64,
+    /// Outputs not read back, by [`OutputSkip`], so an output the comparison
+    /// does not see is never silent.
+    output_skips: [AtomicU64; 4],
 }
 
 /// One set of counters per site (`Site::index`), so a V6 result never prints
@@ -251,6 +302,9 @@ impl Counters {
             controls: [const { AtomicU64::new(0) }; 3],
             controls_caught: [const { AtomicU64::new(0) }; 3],
             skips: [const { AtomicU64::new(0) }; 5],
+            outputs: AtomicU64::new(0),
+            outputs_differing: AtomicU64::new(0),
+            output_skips: [const { AtomicU64::new(0) }; 4],
         }
     }
 }
@@ -269,6 +323,15 @@ pub fn note_hook_call(site: Site) {
 pub fn note_reached(site: Site) {
     if on() {
         COUNTERS[site.index()].reached.fetch_add(1, Relaxed);
+    }
+}
+
+/// Counts one output at `site` that was not read back, with its reason. Off,
+/// does nothing.
+#[inline]
+pub fn note_output_skip(site: Site, reason: OutputSkip) {
+    if on() {
+        COUNTERS[site.index()].output_skips[reason.index()].fetch_add(1, Relaxed);
     }
 }
 
@@ -293,14 +356,96 @@ pub fn counted(site: Site, left: Option<&[u8]>, right: Option<&[u8]>) -> Option<
 /// The counting itself, without the switch check, so a test can drive it with
 /// the switch off (the env is a `OnceLock`, not settable in a test).
 fn count_on(site: Site, left: Option<&[u8]>, right: Option<&[u8]>) -> Option<Compared> {
+    let outcome = match (left, right) {
+        (Some(left), Some(right)) => Some(compare(left, right)),
+        _ => None,
+    };
+    tally(site, outcome)
+}
+
+/// The verdict of a capture of several outputs (every UAV a pass writes, in
+/// the order both runs collect them), with how many output pairs were compared
+/// and how many differed. Pure, so it is tested without a device.
+///
+/// The capture is `Same` only when both runs have the same number of outputs
+/// and every pair is identical. A `Mismatch` reports its byte offset counted
+/// over the outputs laid end to end, so `at` past the first output's length
+/// names a later output. Different output counts are a `Length` of the two
+/// counts, and every unpaired output counts as differing.
+pub fn compare_outputs(left: &[Vec<u8>], right: &[Vec<u8>]) -> (Compared, u64, u64) {
+    let pairs = left.len().min(right.len());
+    let mut first: Option<Compared> = None;
+    let mut differing = left.len().abs_diff(right.len()) as u64;
+    let mut offset = 0usize;
+    for (l, r) in left.iter().zip(right) {
+        let outcome = compare(l, r);
+        if outcome != Compared::Same {
+            differing += 1;
+            if first.is_none() {
+                first = Some(match outcome {
+                    Compared::Mismatch { at, left, right } => Compared::Mismatch {
+                        at: offset + at,
+                        left,
+                        right,
+                    },
+                    other => other,
+                });
+            }
+        }
+        offset += l.len();
+    }
+    let verdict = if left.len() != right.len() {
+        Compared::Length {
+            left: left.len(),
+            right: right.len(),
+        }
+    } else {
+        first.unwrap_or(Compared::Same)
+    };
+    (verdict, pairs as u64, differing)
+}
+
+/// Records one comparison of a site's two captures, each a list of outputs
+/// ([`compare_outputs`]). `None` is a capture that produced no bytes. Off,
+/// returns at once.
+pub fn counted_outputs(
+    site: Site,
+    left: Option<&[Vec<u8>]>,
+    right: Option<&[Vec<u8>]>,
+) -> Option<Compared> {
+    if !on() {
+        return None;
+    }
+    count_outputs_on(site, left, right)
+}
+
+fn count_outputs_on(
+    site: Site,
+    left: Option<&[Vec<u8>]>,
+    right: Option<&[Vec<u8>]>,
+) -> Option<Compared> {
+    let outcome = match (left, right) {
+        (Some(left), Some(right)) => {
+            let (verdict, pairs, differing) = compare_outputs(left, right);
+            let c = &COUNTERS[site.index()];
+            c.outputs.fetch_add(pairs, Relaxed);
+            c.outputs_differing.fetch_add(differing, Relaxed);
+            Some(verdict)
+        }
+        _ => None,
+    };
+    tally(site, outcome)
+}
+
+/// Counts one comparison's verdict (`None`: the capture failed).
+fn tally(site: Site, outcome: Option<Compared>) -> Option<Compared> {
     let c = &COUNTERS[site.index()];
     // An attempt is issued whether or not the capture produced bytes.
     c.issued.fetch_add(1, Relaxed);
-    let (Some(left), Some(right)) = (left, right) else {
+    let Some(outcome) = outcome else {
         c.failed.fetch_add(1, Relaxed);
         return None;
     };
-    let outcome = compare(left, right);
     match outcome {
         Compared::Same => {
             c.same.fetch_add(1, Relaxed);
@@ -375,12 +520,34 @@ pub fn end_frame() {
 /// Zeroes one site's counters, so the next report is "since the last reset".
 pub fn reset(site: Site) {
     let c = &COUNTERS[site.index()];
-    for a in [&c.hook_calls, &c.reached, &c.issued, &c.failed, &c.same, &c.differing] {
+    for a in [
+        &c.hook_calls,
+        &c.reached,
+        &c.issued,
+        &c.failed,
+        &c.same,
+        &c.differing,
+        &c.outputs,
+        &c.outputs_differing,
+    ] {
         a.store(0, Relaxed);
     }
-    for a in c.controls.iter().chain(c.controls_caught.iter()).chain(c.skips.iter()) {
+    for a in c
+        .controls
+        .iter()
+        .chain(c.controls_caught.iter())
+        .chain(c.skips.iter())
+        .chain(c.output_skips.iter())
+    {
         a.store(0, Relaxed);
     }
+}
+
+fn output_skip_summary(site: Site) -> String {
+    let c = &COUNTERS[site.index()];
+    OutputSkip::ALL
+        .map(|r| format!("{} {}", r.word(), c.output_skips[r.index()].load(Relaxed)))
+        .join(", ")
 }
 
 fn skip_summary(site: Site) -> String {
@@ -440,6 +607,8 @@ pub fn report(site: Site) {
     let caught: u64 = c.controls_caught.iter().map(|a| a.load(Relaxed)).sum();
     let each = control_summary(site);
     let skips = skip_summary(site);
+    let (outputs, outputs_differing) = (c.outputs.load(Relaxed), c.outputs_differing.load(Relaxed));
+    let outputs_skipped = output_skip_summary(site);
     // `compared` is the pairs actually compared (both runs produced bytes), the
     // number the floor N and the "differing = 0" rule are checked against; a
     // failed capture is `issued` minus `compared`, so a run where every capture
@@ -456,8 +625,10 @@ pub fn report(site: Site) {
         failed,
         controls,
         controls_caught = caught,
+        outputs,
+        outputs_differing,
         frames,
-        "v21b compare: {} compare: hook_calls {}, reached {}, issued {}, compared {}, same {}, differing {}, failed {}; controls {}, caught {} ({}); skips ({}); over {} frames",
+        "v21b compare: {} compare: hook_calls {}, reached {}, issued {}, compared {}, same {}, differing {}, failed {}; controls {}, caught {} ({}); outputs {}, outputs differing {}, outputs skipped ({}); skips ({}); over {} frames",
         site.word(),
         hook_calls,
         reached,
@@ -469,6 +640,9 @@ pub fn report(site: Site) {
         controls,
         caught,
         each,
+        outputs,
+        outputs_differing,
+        outputs_skipped,
         skips,
         frames,
     );
@@ -588,6 +762,76 @@ fn run_controls_on(site: Site, baseline: &[u8]) -> bool {
     let c_const = count_control_on(site, Control::WrongConstant, compare(baseline, &wrong_const));
 
     c_out && c_tex && c_const
+}
+
+/// The three deliberate errors of [`run_controls`] on a capture of several
+/// outputs, each a copy of `baseline` with one change: every byte of every
+/// output inverted (an empty capture gets one output of one byte), the first
+/// byte of the first output flipped, the last byte of the last output flipped
+/// (an empty output gets a byte). Pure, so it is tested without a device.
+pub fn corrupted_outputs(baseline: &[Vec<u8>]) -> [(Control, Vec<Vec<u8>>); 3] {
+    let wrong_output: Vec<Vec<u8>> = if baseline.is_empty() {
+        vec![vec![0xFF]]
+    } else {
+        baseline
+            .iter()
+            .map(|o| if o.is_empty() { vec![0xFF] } else { o.iter().map(|b| !b).collect() })
+            .collect()
+    };
+    let mut wrong_texel = baseline.to_vec();
+    match wrong_texel.first_mut() {
+        Some(first) => match first.first_mut() {
+            Some(byte) => *byte ^= 0x01,
+            None => first.push(0x01),
+        },
+        None => wrong_texel.push(vec![0x01]),
+    }
+    let mut wrong_const = baseline.to_vec();
+    match wrong_const.last_mut() {
+        Some(last) => match last.last_mut() {
+            Some(byte) => *byte ^= 0x80,
+            None => last.push(0x80),
+        },
+        None => wrong_const.push(vec![0x80]),
+    }
+    [
+        (Control::WrongOutput, wrong_output),
+        (Control::WrongTexel, wrong_texel),
+        (Control::WrongConstant, wrong_const),
+    ]
+}
+
+/// [`run_controls`] for a capture of several outputs: each deliberate error
+/// goes through [`compare_outputs`], the comparison the captures themselves go
+/// through. Returns `true` only if every control is caught.
+pub fn run_controls_outputs(site: Site, baseline: &[Vec<u8>]) -> bool {
+    if !on() {
+        return false;
+    }
+    corrupted_outputs(baseline)
+        .into_iter()
+        .map(|(control, corrupted)| {
+            count_control_on(site, control, compare_outputs(baseline, &corrupted).0)
+        })
+        .fold(true, |all, caught| all && caught)
+}
+
+/// [`self_compare_ok`] for a capture of several outputs, through
+/// [`compare_outputs`].
+pub fn self_compare_outputs_ok(site: Site, copy_a: &[Vec<u8>], copy_b: &[Vec<u8>]) -> bool {
+    let (outcome, _, differing) = compare_outputs(copy_a, copy_b);
+    let ok = matches!(outcome, Compared::Same);
+    if !ok {
+        tracing::warn!(
+            site = site.word(),
+            outputs_a = copy_a.len(),
+            outputs_b = copy_b.len(),
+            differing,
+            ?outcome,
+            "v21b compare: two-copy self-compare control failed (readback/plumbing fault)"
+        );
+    }
+    ok
 }
 
 /// Deliberate-identical control: compares two independent readback copies
@@ -818,6 +1062,61 @@ mod tests {
                 right: b'X'
             }
         );
+    }
+
+    #[test]
+    fn every_output_is_compared_not_only_the_first() {
+        let left = vec![b"abcd".to_vec(), b"wxyz".to_vec()];
+        assert_eq!(compare_outputs(&left, &left.clone()), (Compared::Same, 2, 0));
+        // V5's pass writes two UAVs: a wrong second output must be caught.
+        let right = vec![b"abcd".to_vec(), b"wxQz".to_vec()];
+        assert_eq!(
+            compare_outputs(&left, &right),
+            (
+                Compared::Mismatch {
+                    at: 6,
+                    left: b'y',
+                    right: b'Q'
+                },
+                2,
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn every_control_on_a_list_of_outputs_is_caught_by_compare_outputs() {
+        let baselines: [Vec<Vec<u8>>; 4] = [
+            vec![b"abcd".to_vec(), b"wxyz".to_vec()],
+            vec![Vec::new(), b"z".to_vec()],
+            vec![Vec::new()],
+            Vec::new(),
+        ];
+        for baseline in &baselines {
+            for (control, corrupted) in corrupted_outputs(baseline) {
+                assert!(
+                    control_caught(compare_outputs(baseline, &corrupted).0),
+                    "{control:?} not caught on {baseline:?}"
+                );
+            }
+        }
+        // The texel and constant controls touch the first and the last output.
+        let [_, (_, texel), (_, constant)] = corrupted_outputs(&baselines[0]);
+        assert_eq!(texel[1], baselines[0][1]);
+        assert_ne!(texel[0], baselines[0][0]);
+        assert_eq!(constant[0], baselines[0][0]);
+        assert_ne!(constant[1], baselines[0][1]);
+    }
+
+    #[test]
+    fn a_missing_output_is_not_same() {
+        let left = vec![b"abcd".to_vec(), b"wxyz".to_vec()];
+        let right = vec![b"abcd".to_vec()];
+        assert_eq!(
+            compare_outputs(&left, &right),
+            (Compared::Length { left: 2, right: 1 }, 1, 1)
+        );
+        assert_eq!(compare_outputs(&[], &[]), (Compared::Same, 0, 0));
     }
 
     #[test]

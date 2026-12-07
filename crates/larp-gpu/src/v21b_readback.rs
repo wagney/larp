@@ -13,17 +13,27 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::descriptor::View;
 use crate::host::HostList;
 use crate::object::This;
-use crate::v21b::{self, PairQueue, PassRun, Site, SkipReason};
+use crate::v21b::{self, OutputSkip, PairQueue, PassRun, Site, SkipReason};
 
-/// Maximum bytes copied per V21b staging readback (4 MiB).
+/// Maximum bytes copied per output of a V21b staging readback (4 MiB).
 const V21B_MAX_READBACK_BYTES: u64 = 4 * 1024 * 1024;
 
-struct V21bStaging {
+/// Maximum outputs read back per capture (every UAV buffer, then every UAV
+/// texture or render target, in the order [`collect_outputs`] finds them).
+const V21B_MAX_OUTPUTS: usize = 8;
+
+/// One output's readback.
+struct V21bOutput {
     buffer: ID3D12Resource,
     /// Second independent readback copy of Run 1's output for the real two-copy
     /// self-compare control (`v21b::self_compare_ok`).
     self_copy: Option<ID3D12Resource>,
     len: usize,
+}
+
+/// Every output of one capture, in the order both runs collect them.
+struct V21bStaging {
+    outputs: Vec<V21bOutput>,
 }
 
 // SAFETY: D3D12 resources are free-threaded; accessed only under `V21B_QUEUE`
@@ -128,52 +138,74 @@ fn collect_outputs(
     (textures, buffers)
 }
 
-fn copy_output(
+/// One output to read back, sized before anything is allocated or recorded.
+enum Planned<'a> {
+    Buffer {
+        shadow: &'a crate::shadow::Shadow,
+        offset: u64,
+        len: u64,
+    },
+    Texture {
+        tex: &'a crate::resource::HostTexture,
+        state: u32,
+        depth_stencil: bool,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        len: u64,
+    },
+}
+
+impl Planned<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Planned::Buffer { len, .. } | Planned::Texture { len, .. } => *len,
+        }
+    }
+}
+
+/// Sizes every output (every UAV buffer, then every UAV texture or render
+/// target), counting each one it leaves out ([`v21b::OutputSkip`]). Records
+/// nothing. `None` (counted) when the host device is gone.
+fn plan_outputs<'a>(
     site: Site,
-    list: &HostList,
-    textures: &[(Arc<crate::resource::HostTexture>, bool)],
-    buffers: &[(Arc<crate::shadow::Shadow>, u64, u64)],
-    make_self_copy: bool,
-) -> Option<V21bStaging> {
-    if buffers.is_empty() && textures.is_empty() {
-        v21b::note_skip(site, SkipReason::NoOutput);
-        return None;
-    }
-
-    // 1. Prefer the first UAV buffer (e.g. V5 compute write-only buffer).
-    for (shadow, addr, raw_len) in buffers {
-        let Some(offset) = shadow.offset_in(*addr) else { continue };
-        let len = (*raw_len).min(V21B_MAX_READBACK_BYTES).min(shadow.left(*addr));
-        if len == 0 {
-            continue;
-        }
-        let Some(staging) = readback_buffer(len) else {
-            v21b::note_skip(site, SkipReason::AllocFailed);
-            return None;
-        };
-        let self_copy = if make_self_copy { readback_buffer(len) } else { None };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-        // SAFETY: open list, live buffers, bounds checked above.
-        unsafe {
-            list.list.CopyBufferRegion(&staging, 0, &shadow.buffer, offset, len);
-            if let Some(ref copy_b) = self_copy {
-                list.list.CopyBufferRegion(copy_b, 0, &shadow.buffer, offset, len);
-            }
-        }
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
-        return Some(V21bStaging { buffer: staging, self_copy, len: len as usize });
-    }
-
-    // 2. Otherwise copy the first written texture (UAV texture or render target).
+    textures: &'a [(Arc<crate::resource::HostTexture>, bool)],
+    buffers: &'a [(Arc<crate::shadow::Shadow>, u64, u64)],
+) -> Option<(Vec<Planned<'a>>, bool)> {
     let Some(host_device) = crate::host::host() else {
         v21b::note_skip(site, SkipReason::AllocFailed);
         return None;
     };
+    let mut planned: Vec<Planned<'a>> = Vec::new();
     let mut saw_size_reject = false;
+
+    // 1. Every UAV buffer (e.g. V5 compute write-only buffers).
+    for (shadow, addr, raw_len) in buffers {
+        if planned.len() >= V21B_MAX_OUTPUTS {
+            v21b::note_output_skip(site, OutputSkip::OverCap);
+            continue;
+        }
+        let Some(offset) = shadow.offset_in(*addr) else {
+            v21b::note_output_skip(site, OutputSkip::NoCopy);
+            continue;
+        };
+        let len = (*raw_len).min(V21B_MAX_READBACK_BYTES).min(shadow.left(*addr));
+        if len == 0 {
+            saw_size_reject = true;
+            v21b::note_output_skip(site, OutputSkip::SizeCap);
+            continue;
+        }
+        planned.push(Planned::Buffer { shadow, offset, len });
+    }
+
+    // 2. Every written texture (UAV texture or render target).
     for (tex, is_rt) in textures {
+        if planned.len() >= V21B_MAX_OUTPUTS {
+            v21b::note_output_skip(site, OutputSkip::OverCap);
+            continue;
+        }
         // SAFETY: live texture.
         let d = unsafe { tex.texture.GetDesc() };
         if d.SampleDesc.Count > 1 || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            v21b::note_output_skip(site, OutputSkip::Unsupported);
             continue;
         }
         let state = if *is_rt { 0x4 } else { 0x8 };
@@ -204,65 +236,123 @@ fn copy_output(
                 Some(&mut total),
             );
         }
-        if total == 0 || total == u64::MAX || rows == 0 {
-            saw_size_reject = true;
-            continue;
-        }
         let len = u64::from(fp.Footprint.RowPitch) * u64::from(rows * depth);
-        if len == 0 || len > V21B_MAX_READBACK_BYTES {
+        if total == 0 || total == u64::MAX || rows == 0 || len == 0 || len > V21B_MAX_READBACK_BYTES {
             saw_size_reject = true;
+            v21b::note_output_skip(site, OutputSkip::SizeCap);
             continue;
         }
-        let Some(staging) = readback_buffer(len) else {
+        fp.Offset = 0;
+        planned.push(Planned::Texture {
+            tex,
+            state,
+            depth_stencil,
+            footprint: fp,
+            len,
+        });
+    }
+    Some((planned, saw_size_reject))
+}
+
+/// Reads back every output of the pass just recorded on `list`, not only the
+/// first: a pass that writes two UAVs (V5's) is compared on both.
+///
+/// In three steps, so a failure never leaves a copy recorded into a buffer
+/// that is then freed: every output is sized ([`plan_outputs`]), then every
+/// staging buffer is made (an allocation failure returns here, before any
+/// copy is recorded), then every copy is recorded.
+fn copy_output(
+    site: Site,
+    list: &HostList,
+    textures: &[(Arc<crate::resource::HostTexture>, bool)],
+    buffers: &[(Arc<crate::shadow::Shadow>, u64, u64)],
+    make_self_copy: bool,
+) -> Option<V21bStaging> {
+    if buffers.is_empty() && textures.is_empty() {
+        v21b::note_skip(site, SkipReason::NoOutput);
+        return None;
+    }
+
+    // 1. Size every output.
+    let (planned, saw_size_reject) = plan_outputs(site, textures, buffers)?;
+    if planned.is_empty() {
+        v21b::note_skip(
+            site,
+            if saw_size_reject {
+                SkipReason::SizeOutOfRange
+            } else {
+                SkipReason::NoOutput
+            },
+        );
+        return None;
+    }
+
+    // 2. Make every staging buffer before recording anything. A self copy
+    //    that cannot be made only drops the self-compare, as before.
+    let mut outputs: Vec<V21bOutput> = Vec::with_capacity(planned.len());
+    for p in &planned {
+        let Some(buffer) = readback_buffer(p.len()) else {
             v21b::note_skip(site, SkipReason::AllocFailed);
             return None;
         };
-        let self_copy = if make_self_copy { readback_buffer(len) } else { None };
-        fp.Offset = 0;
-        let l = &list.list;
-        let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
-        // SAFETY: open list, live resources, staging sized to full subresource 0 footprint.
-        unsafe {
-            if let Some([read, _]) = &moved {
-                crate::barriers::record_textures(l, std::slice::from_ref(read));
-            }
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&staging),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&tex.texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            if let Some(ref copy_b) = self_copy {
-                let to_b = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(copy_b),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
-                };
-                l.CopyTextureRegion(&to_b, 0, 0, 0, &from, None);
-            }
-            if let Some([_, back]) = &moved {
-                crate::barriers::record_textures(l, std::slice::from_ref(back));
-            }
-        }
-        return Some(V21bStaging { buffer: staging, self_copy, len: len as usize });
+        let self_copy = if make_self_copy { readback_buffer(p.len()) } else { None };
+        outputs.push(V21bOutput {
+            buffer,
+            self_copy,
+            len: p.len() as usize,
+        });
     }
 
-    v21b::note_skip(
-        site,
-        if saw_size_reject {
-            SkipReason::SizeOutOfRange
-        } else {
-            SkipReason::NoOutput
-        },
-    );
-    None
+    // 3. Record every copy; nothing below can fail.
+    for (p, out) in planned.iter().zip(&outputs) {
+        match p {
+            Planned::Buffer { shadow, offset, len } => {
+                crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+                // SAFETY: open list, live buffers, bounds checked when planned.
+                unsafe {
+                    list.list.CopyBufferRegion(&out.buffer, 0, &shadow.buffer, *offset, *len);
+                    if let Some(ref copy_b) = out.self_copy {
+                        list.list.CopyBufferRegion(copy_b, 0, &shadow.buffer, *offset, *len);
+                    }
+                }
+                crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+            }
+            Planned::Texture {
+                tex,
+                state,
+                depth_stencil,
+                footprint,
+                ..
+            } => {
+                let l = &list.list;
+                let moved = crate::barriers::read_first(&tex.texture, *state, *depth_stencil);
+                // SAFETY: open list, live resources, staging sized to full subresource 0 footprint.
+                unsafe {
+                    if let Some([read, _]) = &moved {
+                        crate::barriers::record_textures(l, std::slice::from_ref(read));
+                    }
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex.texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    for staging in std::iter::once(&out.buffer).chain(out.self_copy.as_ref()) {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(staging),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+                        };
+                        l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                    if let Some([_, back]) = &moved {
+                        crate::barriers::record_textures(l, std::slice::from_ref(back));
+                    }
+                }
+            }
+        }
+    }
+    Some(V21bStaging { outputs })
 }
-
 fn map_buffer(buf: &ID3D12Resource, len: usize) -> Option<Vec<u8>> {
     let mut data = std::ptr::null_mut();
     let range = D3D12_RANGE { Begin: 0, End: len };
@@ -325,28 +415,21 @@ pub(crate) fn drain_completed(finished: u64) {
     }
     let ready = lock_queue().drain_ready(finished);
     for (site, first, second) in ready {
-        let left = first.as_ref().and_then(|s| {
-            let b = map_buffer(&s.buffer, s.len);
-            if b.is_none() {
-                v21b::note_skip(site, SkipReason::MapFailed);
-            }
-            b
-        });
-        let right = second.as_ref().and_then(|s| {
-            let b = map_buffer(&s.buffer, s.len);
-            if b.is_none() {
-                v21b::note_skip(site, SkipReason::MapFailed);
-            }
-            b
-        });
-        let _ = v21b::counted(site, left.as_deref(), right.as_deref());
-        if let Some(left_bytes) = left.as_deref() {
+        let left = first.as_ref().and_then(|s| map_outputs(site, s));
+        let right = second.as_ref().and_then(|s| map_outputs(site, s));
+        let _ = v21b::counted_outputs(site, left.as_deref(), right.as_deref());
+        if let Some(left_outputs) = left.as_deref() {
             if let Some(first_staging) = first.as_ref()
-                && let Some(ref self_buf) = first_staging.self_copy
+                && first_staging.outputs.iter().all(|o| o.self_copy.is_some())
             {
-                match map_buffer(self_buf, first_staging.len) {
+                let copies: Option<Vec<Vec<u8>>> = first_staging
+                    .outputs
+                    .iter()
+                    .map(|o| o.self_copy.as_ref().and_then(|b| map_buffer(b, o.len)))
+                    .collect();
+                match copies {
                     Some(copy_b) => {
-                        let _ = v21b::self_compare_ok(site, left_bytes, &copy_b);
+                        let _ = v21b::self_compare_outputs_ok(site, left_outputs, &copy_b);
                     }
                     None => {
                         v21b::note_skip(site, SkipReason::MapFailed);
@@ -357,9 +440,20 @@ pub(crate) fn drain_completed(finished: u64) {
                     }
                 }
             }
-            let _ = v21b::run_controls(site, left_bytes);
+            let _ = v21b::run_controls_outputs(site, left_outputs);
         }
     }
+}
+
+/// Maps every output of one capture, or `None` (counted as a map failure) if
+/// any of them does not map.
+fn map_outputs(site: Site, staging: &V21bStaging) -> Option<Vec<Vec<u8>>> {
+    let bytes: Option<Vec<Vec<u8>>> =
+        staging.outputs.iter().map(|o| map_buffer(&o.buffer, o.len)).collect();
+    if bytes.is_none() {
+        v21b::note_skip(site, SkipReason::MapFailed);
+    }
+    bytes
 }
 
 #[cfg(test)]
