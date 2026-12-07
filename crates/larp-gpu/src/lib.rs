@@ -17,6 +17,7 @@
 
 mod submitzones;
 pub mod framewaits;
+mod legible; // porto: larp#8, the corner panels at a whole scale, sized by panel_scale
 pub mod antilag2; // porto: V23 Anti-Lag 2 (moesuito-dev/porto#631)
 #[cfg(feature = "aftermath")]
 mod aftermath;

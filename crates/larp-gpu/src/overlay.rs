@@ -942,6 +942,7 @@ mod copy {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
+        if let Some(s) = crate::legible::whole(dpi as f32 / 96.0 * AT_96_DPI * stretch, super::panels::scale()) { return s; } // porto: larp#8, panel_scale away from 100 %: a whole scale times it
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
@@ -1009,6 +1010,7 @@ mod copy {
                 Place::Corner | Place::Top => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
+                    let look = crate::legible::fit(look.scale, (w + 2 * CORNER_INSET, h + 2 * CORNER_INSET), (width, height)).map_or(look, Look::corner); // porto: larp#8, stepped down to the largest whole scale that fits
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
                 }
