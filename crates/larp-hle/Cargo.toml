@@ -36,6 +36,8 @@ windows = { workspace = true, features = [
 ] }
 # porto: E22 thread priorities (LARP_E22_PROBE, LARP_E22_PRIORITY, both off)
 porto-e22 = { path = "../porto-e22" }
+# porto: V26 async-save submit timing (LARP_V26_PROBE, off)
+porto-v26 = { path = "../porto-v26" }
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

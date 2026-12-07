@@ -761,6 +761,26 @@ pub fn finished_with(
     hr
 }
 
+/// Begins a call that stays pending until another thread completes it with
+/// [`XAsyncComplete`]. For work run on a thread of our own that is **not** one
+/// per call: the queue's worker owns the block and calls `XAsyncComplete`
+/// itself, so nothing here spawns a thread.
+///
+/// The provider has no work of its own: `DoWork` never runs (nothing schedules
+/// it), and the result is empty, which is what `submit_async` returns.
+/// // porto: V26 (LARP_V26_SAVE_WRITER, off)
+pub fn pending_external(block: *mut AsyncBlock, identity: *const c_void) -> HRESULT {
+    extern "system" fn provider(op: u32, _: *const ProviderData) -> HRESULT {
+        if op == OP_CANCEL {
+            // The title gave up on it: the writer still writes, and the block
+            // is completed by its owner; nothing to undo here.
+            return E_ABORT;
+        }
+        S_OK
+    }
+    XAsyncBegin(block, std::ptr::null_mut(), identity, std::ptr::null(), Some(provider))
+}
+
 /// Like [`finished_with`], but the result comes from `work`, run on a
 /// thread of ours; the call stays pending until it returns (a dialog, say).
 pub fn pending_with(

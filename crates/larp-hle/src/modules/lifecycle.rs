@@ -343,6 +343,10 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+        // porto: V26 (LARP_V26_SAVE_WRITER, off) — a queued save is written
+        // inside the deadline; past it, the process ends as before and the
+        // previous version is what the next start loads.
+        porto_v26::writer::drain_all();
         finish("suspended");
     });
     std::thread::spawn(move || {

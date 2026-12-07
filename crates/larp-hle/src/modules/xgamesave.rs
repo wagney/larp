@@ -435,10 +435,35 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
+// porto: V26 step 2 (LARP_V26_SAVE_WRITER, off) — the writer thread runs
+// today's `Update::submit` unchanged, from a job that owns its data.
+/// The writer's completion: the call `submit_async` begun and left pending.
+fn v26_complete(block: usize, _identity: usize, hr: i32) {
+    // COMPLETE the call `pending_external` began, do not begin another.
+    // `finished` goes through `XAsyncBegin`, which returns E_INVALIDARG for a
+    // block already in flight (`xasync.rs:543`); the block would stay pending
+    // for ever and a title waiting on it would hang. `pending_external`'s
+    // provider has no result bytes, so the size is 0.
+    xasync::XAsyncComplete(block as *mut AsyncBlock, hr, 0);
+}
+
+/// The writer's write: the job's own `Update`, submitted.
+pub(crate) fn v26_write(job: &porto_v26::writer::Job) -> i32 {
+    let update = Update {
+        name: job.name.clone(),
+        dir: job.dir.clone(),
+        display: job.display.clone(),
+        changes: job.changes.clone(),
+    };
+    update.submit()
+}
+
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
+        porto_v26::lock_begin(); // porto: V26 probe (LARP_V26_PROBE, off)
         let _saves = saves_lock();
+        porto_v26::lock_taken(); // porto: V26 probe (LARP_V26_PROBE, off)
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -684,6 +709,8 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    // porto: V26 (LARP_V26_SAVE_WRITER, off) — a queued save is written before a read sees the version.
+    porto_v26::writer::drain();
     let result = get(provider)
         .ok_or(E_INVALIDARG)
         .map(|p| xasync::bytes(p.remaining() as i64));
@@ -699,6 +726,8 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    // porto: V26 (LARP_V26_SAVE_WRITER, off) — a queued save is written before a read sees the version.
+    porto_v26::writer::drain();
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
@@ -726,6 +755,8 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
+    // porto: V26 (LARP_V26_SAVE_WRITER, off) — a queued save is written before a read sees the version.
+    porto_v26::writer::drain();
     report(&p.root, |n| n == name, context, callback);
     S_OK
 }
@@ -739,6 +770,8 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
+    // porto: V26 (LARP_V26_SAVE_WRITER, off) — a queued save is written before a read sees the version.
+    porto_v26::writer::drain();
     report(&p.root, |_| true, context, callback);
     S_OK
 }
@@ -773,6 +806,8 @@ extern "system" fn enumerate_blobs(
         return E_INVALIDARG;
     };
     let prefix = text(prefix).unwrap_or_default();
+    // porto: V26 (LARP_V26_SAVE_WRITER, off) — a queued save is written before a read sees the version.
+    porto_v26::writer::drain();
     let blobs = {
         let _saves = saves_lock();
         let version = current_named(&c.dir, &c.name).ok().flatten();
@@ -804,6 +839,8 @@ extern "system" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
+    // porto: V26 (LARP_V26_SAVE_WRITER, off) — a queued save is written before a read sees the version.
+    porto_v26::writer::drain();
     let blobs = match read(c, names(blob_names, wanted)) {
         Ok(blobs) => blobs,
         Err(hr) => return hr,
@@ -826,6 +863,11 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    // porto: V26 (LARP_V26_SAVE_WRITER, off) — the async read drains too. It
+    // was the one read-like path without it, so a queued save could be
+    // invisible to it: `read` takes `saves_lock`, which does not order a read
+    // against a submit the writer has not started.
+    porto_v26::writer::drain();
     let result = match get(container) {
         Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
@@ -930,7 +972,54 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+    // porto: V26 step 2 (LARP_V26_SAVE_WRITER, off) — the write leaves this
+    // thread, but the CALL is begun here: the title may query, wait on or
+    // clean up the block the moment this returns, so the call must be pending
+    // before it does, not be created later by the writer.
+    if porto_v26::writer::on() {
+        // The writer runs our write and completes our call, never its own.
+        porto_v26::writer::wire(v26_write, v26_complete);
+        let identity = (&raw const SUBMIT).cast();
+        let Some(update) = get(update) else { return E_INVALIDARG };
+        // The call is begun here and stays pending: the title may query, wait
+        // on or clean up the block the instant this returns.
+        let begun = xasync::pending_external(block, identity);
+        if begun < 0 {
+            // Not pending: run it inline, so the title is never left waiting.
+            let timer = porto_v26::begin();
+            let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+            porto_v26::end(timer, hr);
+            return xasync::finished(block, identity, hr);
+        }
+        // The handle can go away as soon as this returns (`close_update`), so
+        // the job takes its own copy of everything the write needs, plus the
+        // call the writer must complete.
+        let job = porto_v26::job(
+            update.name.clone(),
+            update.dir.clone(),
+            update.display.clone(),
+            update.changes.clone(),
+            block as usize,
+            identity as usize,
+        );
+        return match porto_v26::writer::queue(job) {
+            true => S_OK, // completed by the writer, on its own thread
+            false => {
+                // The writer refused (its thread did not start). The call is
+                // ALREADY begun and pending, so it must be completed, not
+                // re-begun: `finished` calls `XAsyncBegin`, which refuses a
+                // block that is in flight, and the title would wait forever.
+                let timer = porto_v26::begin();
+                let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+                porto_v26::end(timer, hr);
+                xasync::XAsyncComplete(block, hr, 0);
+                hr
+            }
+        };
+    }
+    let timer = porto_v26::begin(); // porto: V26 probe (LARP_V26_PROBE, off)
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    porto_v26::end(timer, hr); // porto: V26 probe (LARP_V26_PROBE, off)
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -970,3 +1059,26 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+#[test]
+fn a_writer_completion_leaves_no_call_pending() {
+    use super::*;
+    // The call `submit_async` begins stays pending until the writer completes
+    // it. Completing through `xasync::finished` would `XAsyncBegin` a block
+    // that is already in flight, which `XAsyncBegin` refuses, and the block
+    // would stay pending for ever. This is the writer's real completion
+    // function, not a stand-in, so the path the A/B runs is the one tested.
+    // SAFETY: a block of our own, filled as the title's would be, and no
+    // queue handle: nothing is scheduled on it.
+    let mut block = unsafe { std::mem::zeroed::<AsyncBlock>() };
+    let identity = (&raw const SUBMIT).cast();
+    let begun = xasync::pending_external(&mut block, identity);
+    assert!(begun >= 0, "the call begins: {begun:#x}");
+    // What the title would see while the writer is still working.
+    let before = xasync::XAsyncGetStatus(&mut block, false);
+    assert_eq!(before, xasync::E_PENDING, "pending before the writer runs");
+    v26_complete(&mut block as *mut _ as usize, identity as usize, S_OK);
+    let after = xasync::XAsyncGetStatus(&mut block, false);
+    assert_ne!(after, xasync::E_PENDING, "the writer's completion landed: {after:#x}");
+}

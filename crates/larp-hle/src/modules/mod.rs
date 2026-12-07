@@ -49,6 +49,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     if porto_menu::on() {
         tracing::info!("Porto menu: {} row(s) on the F10 page", porto_menu::ROWS.len());
     }
+    // A probe's state, said once at startup rather than at its first event: a
+    // run with no event and a run with the switch off would otherwise read the
+    // same. Here, not in an export: not every title calls the export that
+    // would carry it (this one calls none of xgameruntime's initialisers).
+    tracing::info!("{}", porto_v26::enabled_line()); // porto: V26 probe's state (LARP_V26_PROBE, off)
+    tracing::info!("{}", porto_v26::writer::enabled_line()); // porto: V26 writer's state (LARP_V26_SAVE_WRITER, off)
     vec![
         kernel::module(),
         xgameruntime::module(),

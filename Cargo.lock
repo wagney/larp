@@ -291,6 +291,7 @@ dependencies = [
  "porto-e22",
  "porto-menu",
  "porto-v16",
+ "porto-v26",
  "tracing",
  "windows",
  "windows-sys",
@@ -582,6 +583,13 @@ dependencies = [
  "blake3",
  "tracing",
  "zlib-rs",
+]
+
+[[package]]
+name = "porto-v26"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]
