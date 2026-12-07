@@ -1,5 +1,5 @@
-//! V16 Part 2: optional persistent decoded-result store for `zlib`-only
-//! DirectStorage file requests (`LARP_V16_ZLIB_CACHE=1`, off by default).
+//! V16 Part 2: persistent decoded-result store for `zlib`-only
+//! DirectStorage file requests (`LARP_V16_ZLIB_CACHE`, on by default; `0` disables).
 //!
 //! Kept in `<cache>/dstorage/v16-zlib/` separate from larp's `BCPack` store so
 //! interleaved A/B runs with the switch off remain completely isolated.
@@ -45,15 +45,15 @@ thread_local! {
     static READERS: RefCell<Vec<(u64, File)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Whether `LARP_V16_ZLIB_CACHE` is active. Initializes and logs the state once.
+/// Whether `LARP_V16_ZLIB_CACHE` is active (on by default; `0` turns it off).
 #[inline]
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var("LARP_V16_ZLIB_CACHE").ok();
-        let on = crate::parse_flag(raw.as_deref());
+        let on = crate::parse_default_on_flag(raw.as_deref());
         tracing::info!(
-            "v16 zlib cache (LARP_V16_ZLIB_CACHE): {}",
+            "v16 zlib cache (LARP_V16_ZLIB_CACHE, default on): {}",
             if on { "on" } else { "off (inert)" }
         );
         on

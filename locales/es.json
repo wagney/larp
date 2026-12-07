@@ -251,7 +251,7 @@
         "porto.on": "activado",
         "porto.page_about.porto": "Los interruptores propios del fork. Desactivados por defecto, y una variable ajustada antes de iniciar tiene prioridad.",
         "porto.section.porto": "Porto",
-        "porto.zlib_cache.help": "Caché de zlib decodificado",
+        "porto.zlib_cache.help": "Caché de zlib decodificado (activado por defecto; ~11 GB en disco)",
         "setting.alpha_transmission.about": "Calidad de la luz a través de superficies finas (hojas, tela).",
         "setting.alpha_transmission.label": "Luz a través de superficies finas",
         "setting.antilag2.about": "El controlador empieza cada fotograma lo más tarde que la tarjeta lo admite, así lo que hace el mando se ve antes. Se apaga solo mientras se generan fotogramas. Tarjetas AMD.",

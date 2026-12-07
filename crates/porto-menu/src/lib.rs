@@ -74,7 +74,7 @@ pub const ROWS: &[Row] = &[
     Row {
         key: "zlib_cache",
         env: "LARP_V16_ZLIB_CACHE",
-        choices: &[("0", "porto.off"), ("1", "porto.on")],
+        choices: &[("1", "porto.on"), ("0", "porto.off")],
         when: When::NextStart,
         help: "porto.zlib_cache.help",
     },
@@ -394,6 +394,32 @@ bvh_quality = default
         // A person's variable is still refused, which is the whole point of
         // the marker not being a blanket pass.
         assert!(!editable(row, Some("0"), &[]));
+    }
+
+    #[test]
+    fn zlib_cache_defaults_to_on_and_zero_turns_it_off() {
+        let row = row_for("zlib_cache").expect("the row");
+        assert_eq!(
+            effective(row, None, None, &[]),
+            Value {
+                value: "1",
+                source: Source::Default,
+            }
+        );
+        assert_eq!(
+            effective(row, None, Some("0"), &[]),
+            Value {
+                value: "0",
+                source: Source::File,
+            }
+        );
+        assert_eq!(
+            effective(row, Some("0"), None, &[]),
+            Value {
+                value: "0",
+                source: Source::Environment,
+            }
+        );
     }
 
     #[test]

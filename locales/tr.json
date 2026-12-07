@@ -250,7 +250,7 @@
         "porto.on": "açık",
         "porto.page_about.porto": "Çatalın kendi anahtarları. Varsayılan olarak kapalı ve başlatmadan önce ayarlanan değişken kazanır.",
         "porto.section.porto": "Porto",
-        "porto.zlib_cache.help": "Çözülmüş zlib önbelleği",
+        "porto.zlib_cache.help": "Çözülmüş zlib önbelleği (varsayılan açık; diskte ~11 GB)",
         "setting.alpha_transmission.about": "İnce yüzeylerden (yaprak, kumaş) geçen ışık kalitesi.",
         "setting.alpha_transmission.label": "İnce yüzey ışığı",
         "setting.antilag2.about": "Daha düşük giriş gecikmesi için oyun adımını en geç başlatır. Kare oluşturma çalışırken kendiliğinden kapanır (AMD).",

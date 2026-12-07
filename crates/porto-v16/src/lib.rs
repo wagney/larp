@@ -1,10 +1,9 @@
-//! V16 measurement (`LARP_V16_STATS=1`) and optional `zlib` decoded-result cache
-//! (`LARP_V16_ZLIB_CACHE=1`), both off by default.
+//! V16 measurement (`LARP_V16_STATS=1`, off by default) and `zlib`
+//! decoded-result cache (`LARP_V16_ZLIB_CACHE`, on by default; `0` turns off).
 //!
-//! Controlled by `LARP_V16_STATS=1` and `LARP_V16_ZLIB_CACHE=1` (off by default).
-//! With the switches off, `enabled()` / `zlib_cache::enabled()` return `false` via
-//! cached `OnceLock`s and callers skip all timing, cache I/O, extra locks, and
-//! per-window logging.
+//! With either switch disabled, `enabled()` / `zlib_cache::enabled()` return
+//! `false` via cached `OnceLock`s and callers skip all timing, cache I/O, extra
+//! locks, and per-window logging.
 
 pub mod zlib_cache;
 
@@ -144,6 +143,19 @@ static WORLD_REACHED_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Parses `LARP_V16_STATS` (truthy unless unset, empty, or `"0"`).
 pub fn parse_flag(val: Option<&str>) -> bool {
     val.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Parses a default-on switch (`LARP_V16_ZLIB_CACHE`): active unless explicitly
+/// set to `"0"`, `"false"`, or `"off"` (trimmed, ASCII case-insensitive).
+pub fn parse_default_on_flag(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => {
+            !v.eq_ignore_ascii_case("0")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("off")
+        }
+    }
 }
 
 /// Whether `LARP_V16_STATS` is active. Initializes and logs the state once.
@@ -456,6 +468,18 @@ mod tests {
         assert!(!parse_flag(Some("0")));
         assert!(parse_flag(Some("1")));
         assert!(parse_flag(Some("true")));
+    }
+
+    #[test]
+    fn default_on_flag_turns_off_only_when_explicitly_disabled() {
+        assert!(parse_default_on_flag(None));
+        assert!(parse_default_on_flag(Some("")));
+        assert!(parse_default_on_flag(Some("1")));
+        assert!(parse_default_on_flag(Some("true")));
+        assert!(!parse_default_on_flag(Some("0")));
+        assert!(!parse_default_on_flag(Some(" 0 ")));
+        assert!(!parse_default_on_flag(Some("false")));
+        assert!(!parse_default_on_flag(Some("OFF")));
     }
 
     #[test]

@@ -208,7 +208,7 @@
         "porto.mb.2048": "2048 MB",
         "porto.fg_pacing.help": "Ritmo da geração de quadros",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",
-        "porto.zlib_cache.help": "Cache de zlib decodificado",
+        "porto.zlib_cache.help": "Cache de zlib decodificado (padrão ligado; ~11 GB em disco)",
         "porto.amd_only_copy.help": "Decodifica uma cópia no tratador de falhas (AMD)",
         "porto.low_room_mb.help": "Espaço abaixo de 4 GiB reservado para pedidos de 32 bits",
         "porto.about.environment": "Fixado por {0}={1} antes de iniciar: mude fora do jogo.",

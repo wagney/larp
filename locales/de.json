@@ -253,7 +253,7 @@
         "porto.on": "an",
         "porto.page_about.porto": "Die eigenen Schalter des Forks. Standardmäßig aus, und eine vor dem Start gesetzte Variable gewinnt.",
         "porto.section.porto": "Porto",
-        "porto.zlib_cache.help": "Cache für entpacktes zlib",
+        "porto.zlib_cache.help": "Cache für entpacktes zlib (Standard ein; ~11 GB auf Datenträger)",
         "setting.alpha_transmission.about": "Qualität des Lichts durch dünne Oberflächen (Blätter, Stoff).",
         "setting.alpha_transmission.label": "Lichtdurchlässigkeit",
         "setting.antilag2.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Aus, solange die Frame-Erzeugung läuft (AMD).",
