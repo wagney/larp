@@ -106,7 +106,8 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// set and not 0).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0")
+        || crate::m25::on()) // porto: M25 spans need the sums
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -305,6 +306,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
+    crate::m25::rgp_mark(list, m.marks.last().map(|l| l.scope), scope, name.as_ref()); // porto: M25 (LARP_M25_RGP)
     m.marks.push(Mark { scope, name });
 }
 
@@ -324,6 +326,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     if !m.on || count == 0 {
         return;
     }
+    crate::m25::rgp_close(list, m.marks.last().map(|l| l.scope)); // porto: M25 (LARP_M25_RGP)
     let Some(stamps) = &m.stamps else {
         return;
     };
@@ -689,6 +692,7 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        crate::m25::card_stretch(queue, mark.scope, mark.name.as_ref(), ticks); // porto: M25
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -922,6 +926,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    crate::m25::report(frames); // porto: M25
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

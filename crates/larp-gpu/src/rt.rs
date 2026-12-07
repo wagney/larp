@@ -1219,7 +1219,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
-    let ready = made();
+    let ready = made().filter(|_| crate::m25::ray_queries(hash)); // porto: M25 (LARP_M25_RT_OFF drops them)
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1862,7 +1862,7 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || !crate::m25::ray_queries(hash) { // porto: M25 (LARP_M25_RT_OFF drops them)
         count(hash, P_DROPPED);
         return false;
     }

@@ -78,6 +78,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod m25; // porto: M25 spans (moesuito-dev/porto#607)
 mod fillclose;
 mod formatviews;
 mod halves;
