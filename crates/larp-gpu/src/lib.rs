@@ -129,6 +129,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 pub mod v21b; // porto: V21b's image comparator (LARP_V21B_COMPARE), moesuito-dev/porto#620.
+pub(crate) mod v21b_readback; // porto: V21b's release+diag GPU readback (LARP_V21B_COMPARE), moesuito-dev/porto#620.
 pub mod v21d; // porto: V21d's probe of V6's graphics pass (LARP_V21D_PROBE), moesuito-dev/porto#621.
 pub mod v20margin; // porto: V20 budget margin (LARP_V20_MARGIN_MB), moesuito-dev/porto#613.
 pub mod v20mips; // porto: V20 mip cap (LARP_V20_MIPS_BC), moesuito-dev/porto#613.

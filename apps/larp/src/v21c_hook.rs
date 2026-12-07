@@ -12,6 +12,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use larp_hle::v21b::{self, PassRun, Site};
 use larp_hle::v21c;
 
 /// Seconds per counting window. The clock starts at the first Present after the
@@ -47,26 +48,54 @@ extern "system" fn hook(ctx: u64, x: u64, y: u64, z: u64) -> u64 {
     let original: Dispatch =
         unsafe { std::mem::transmute::<usize, Dispatch>(ORIGINAL.load(Ordering::Acquire)) };
     v21c::site_enter();
-    let result = original(ctx, x, y, z);
+    let result = if v21b::is_armed(Site::V5) {
+        v21b::note_hook_call(Site::V5);
+        let seq = v21b::next_call_seq(Site::V5);
+        v21b::enter_run(Site::V5, PassRun::First, seq);
+        let _first = original(ctx, x, y, z);
+        v21b::leave_run();
+        v21b::enter_run(Site::V5, PassRun::Second, seq);
+        let second = original(ctx, x, y, z);
+        v21b::leave_run();
+        second
+    } else {
+        original(ctx, x, y, z)
+    };
     v21c::site_leave();
     result
 }
 
-/// Patches the title's call to `gfx_dispatch` so it reaches the probe's hook,
-/// if the probe is on and the call is the build the probe was written for.
-/// Otherwise it logs why and changes nothing.
+/// Patches the title's call to `gfx_dispatch` so it reaches the hook when
+/// either `LARP_V21C_PROBE=1` or `LARP_V21B_COMPARE=1` is active (one shared
+/// patch per AGENTS.md rule 10), and only when the bytes around the site match
+/// the reference build. Otherwise it logs why and changes nothing.
 ///
 /// # Safety
 /// `base` is the mapped title image, `image_len` bytes long, and no title
 /// thread runs yet (the write over the call is not atomic).
 pub unsafe fn install(base: usize, image_len: usize) {
-    if !v21c::on() {
+    let v21c_on = v21c::on();
+    let v21b_on = v21b::on();
+    if !v21b_on {
+        tracing::info!(
+            "v21b compare: off (LARP_V21B_COMPARE is not 1; nothing installed or allocated)"
+        );
+    }
+    if !v21c_on && !v21b_on {
         tracing::info!("V21c probe: off (LARP_V21C_PROBE is not 1)");
         return;
     }
+    // Check site bytes directly via `v21c::site_ok` so `LARP_V21B_COMPARE=1`
+    // alone arms without requiring `LARP_V21C_PROBE=1` (while still keeping
+    // V21c's own `on()` check untouched for standalone V21c callers).
     // SAFETY: the mapped image, as this function's contract.
-    if !unsafe { v21c::arm(base, image_len) } {
-        tracing::info!("V21c probe: armed=no");
+    if !unsafe { v21c::site_ok(base, image_len) } {
+        if v21c_on {
+            tracing::info!("V21c probe: armed=no");
+        }
+        if v21b_on {
+            tracing::info!("v21b compare: site=v5 armed=no (site bytes did not match)");
+        }
         return;
     }
     IMAGE_BASE.store(base, Ordering::Release);
@@ -77,16 +106,49 @@ pub unsafe fn install(base: usize, image_len: usize) {
     // hook has the entry's signature and lives for the process; no title
     // thread runs yet.
     if let Err(e) = unsafe { larp_loader::call_site(site, &old, hook as *const () as usize) } {
-        tracing::warn!("V21c probe: call-site patch failed ({e}); not armed");
-        tracing::info!("V21c probe: armed=no");
+        if v21c_on {
+            tracing::warn!("V21c probe: call-site patch failed ({e}); not armed");
+            tracing::info!("V21c probe: armed=no");
+        }
+        if v21b_on {
+            tracing::warn!("v21b compare: call-site patch failed ({e}); site=v5 not armed");
+        }
         return;
     }
-    tracing::info!("{}", v21c::armed_line(site));
-    if let Err(e) = std::thread::Builder::new()
-        .name("v21c-report".into())
-        .spawn(report)
-    {
-        tracing::warn!("V21c probe: reporter thread not started ({e})");
+    if v21c_on {
+        tracing::info!("{}", v21c::armed_line(site));
+        if let Err(e) = std::thread::Builder::new()
+            .name("v21c-report".into())
+            .spawn(report)
+        {
+            tracing::warn!("V21c probe: reporter thread not started ({e})");
+        }
+    }
+    if v21b_on && v21b::arm(Site::V5) {
+        v21b::set_armed(Site::V5, true);
+        tracing::info!(
+            site = "v5",
+            rva = format_args!("+{:#x}", v21c::CALL_SITE_RVA),
+            "v21b compare: armed at shared V21c call site"
+        );
+        if let Err(e) = std::thread::Builder::new()
+            .name("v21b-report".into())
+            .spawn(report_v21b)
+        {
+            tracing::warn!("v21b compare: reporter thread not started ({e})");
+        }
+    }
+}
+
+fn report_v21b() {
+    loop {
+        std::thread::sleep(Duration::from_secs(WINDOW_SECS));
+        if v21b::is_armed(Site::V5) {
+            v21b::report(Site::V5);
+        }
+        if v21b::is_armed(Site::V6) {
+            v21b::report(Site::V6);
+        }
     }
 }
 

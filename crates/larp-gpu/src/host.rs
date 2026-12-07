@@ -12659,6 +12659,7 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
+        crate::v21b_readback::mark_submitted(self); // porto: V21b submission ordinal (LARP_V21B_COMPARE)
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for step in &self.deferred().copies {

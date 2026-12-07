@@ -665,6 +665,7 @@ pub fn note_site(groups: [u64; 3]) {
 /// frame and moves the counters into [`CLOSED`] in the same call. Does nothing
 /// with the switch off.
 pub fn end_frame() {
+    crate::v21b::end_frame(); // porto: V21b image comparator (LARP_V21B_COMPARE), moesuito-dev/porto#620.
     if !on() {
         return;
     }
@@ -847,20 +848,17 @@ pub fn site_window_start(image_len: usize) -> Option<usize> {
     (end <= image_len).then_some(start)
 }
 
-/// Whether the probe arms: the call at `base + CALL_SITE_RVA` is the one the
-/// probe was written for ([`site_matches`]). Off, it returns `false` and reads
-/// nothing. A window outside the image, or one that does not match, is logged
-/// with its reason and does not arm.
+/// Checks that the call at `base + CALL_SITE_RVA` matches the reference build
+/// ([`site_matches`]), regardless of whether `LARP_V21C_PROBE` is on, so a
+/// shared hook (such as V21b's comparator) can verify the same call site
+/// without enabling V21c's probe.
 ///
 /// # Safety
 /// `base` is the mapped title image, `image_len` bytes long.
-pub unsafe fn arm(base: usize, image_len: usize) -> bool {
-    if !on() {
-        return false;
-    }
+pub unsafe fn site_ok(base: usize, image_len: usize) -> bool {
     let Some(start) = site_window_start(image_len) else {
         tracing::warn!(
-            "V21c probe: the call site at title+{CALL_SITE_RVA:#x} is outside the image ({image_len} bytes); not armed"
+            "V21c site check: the call site at title+{CALL_SITE_RVA:#x} is outside the image ({image_len} bytes); not armed"
         );
         return false;
     };
@@ -873,17 +871,32 @@ pub unsafe fn arm(base: usize, image_len: usize) -> bool {
         Err(SiteMismatch::WindowDiffers) => {
             let digest = fnv1a64(&site_digest_input(&window));
             tracing::warn!(
-                "V21c probe: the call site at title+{CALL_SITE_RVA:#x} does not match (WindowDiffers; window digest 0x{digest:016x}); not armed"
+                "V21c site check: the call site at title+{CALL_SITE_RVA:#x} does not match (WindowDiffers; window digest 0x{digest:016x}); not armed"
             );
             false
         }
         Err(reason) => {
             tracing::warn!(
-                "V21c probe: the call site at title+{CALL_SITE_RVA:#x} does not match ({reason:?}); not armed"
+                "V21c site check: the call site at title+{CALL_SITE_RVA:#x} does not match ({reason:?}); not armed"
             );
             false
         }
     }
+}
+
+/// Whether the probe arms: the call at `base + CALL_SITE_RVA` is the one the
+/// probe was written for ([`site_matches`]). Off, it returns `false` and reads
+/// nothing. A window outside the image, or one that does not match, is logged
+/// with its reason and does not arm.
+///
+/// # Safety
+/// `base` is the mapped title image, `image_len` bytes long.
+pub unsafe fn arm(base: usize, image_len: usize) -> bool {
+    if !on() {
+        return false;
+    }
+    // SAFETY: caller's contract matches `site_ok`.
+    unsafe { site_ok(base, image_len) }
 }
 
 /// The line for window `window`, from the window the reporter took out of

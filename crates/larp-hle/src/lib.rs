@@ -60,6 +60,7 @@ pub use larp_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;
+pub use larp_gpu::v21b; // porto: V21b image comparator (LARP_V21B_COMPARE), moesuito-dev/porto#620.
 pub use larp_gpu::v21c; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
 pub use larp_gpu::descriptor::view_slot_freed;
 pub use larp_gpu::descriptor::view_slot_freeing;

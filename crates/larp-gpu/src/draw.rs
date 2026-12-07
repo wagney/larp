@@ -4805,11 +4805,55 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        self.v21b_capture_after(list, true); // porto: V21b release+diag readback (LARP_V21B_COMPARE)
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         count_dispatched();
+    }
+
+    /// V21b (moesuito-dev/porto#620): release+diagnostics GPU readback hook,
+    /// inert when `LARP_V21B_COMPARE` is off or outside an armed pass.
+    fn v21b_capture_after(&self, list: &HostList, compute: bool) { // porto: V21b
+        if !crate::v21b::on() || crate::v21b::active_run().is_none() {
+            return;
+        }
+        let targets: &[usize] = if compute { &[] } else { &self.targets };
+        let views = || {
+            let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+                return Vec::new();
+            };
+            let roots = self.roots_ref(compute);
+            let mut out = Vec::new();
+            for stage in &p.stages {
+                for table_plan in &stage.plan.tables {
+                    let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                        continue;
+                    };
+                    let mut entries: Vec<u32> = table_plan
+                        .named
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, n)| n.is_some())
+                        .map(|(k, _)| k as u32)
+                        .collect();
+                    for index in &table_plan.indexed {
+                        let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+                        entries.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+                    }
+                    entries.sort_unstable();
+                    entries.dedup();
+                    for k in entries.into_iter().filter(|&k| k < LIST_MOST) {
+                        if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) {
+                            out.push(view);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        crate::v21b_readback::capture_after(list, views, targets);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -7339,6 +7383,7 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
+            self.v21b_capture_after(list, false); // porto: V21b release+diag readback (LARP_V21B_COMPARE)
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

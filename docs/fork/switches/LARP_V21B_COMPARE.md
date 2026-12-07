@@ -2,10 +2,15 @@
 
 - **Default:** unset (off)
 - **Task:** V21b (moesuito-dev/porto#620)
-- **Owner:** @julianu37
-- **PR:** #13 (per-control counters: #26)
+- **Owner:** @telleszin (building on #13 and #26 by @julianu37)
+- **PR:** #13, #26, #43
 - **Expires:** M26 + 14 days
+- **Menu:** no
 
-Image comparator: a pass at each site (V5's compute dispatch, V6's graphics draw) is run twice by larp's path and the two outputs compared byte for byte, with the deliberate-error controls (output, texel, constant). Counters and a `v21b compare` line (our own shape; teaching `compare_acceptance.py` to read it is a follow-up).
+Image comparator: a pass at each site (V5's compute dispatch `0x1469811`, V6's graphics draw `0x0110_9bff`) is run twice by larp's path and the two outputs compared byte for byte, with the deliberate-error controls (output, texel, constant).
 
-Does not arm until the sites' RVAs are known (`crates/larp-gpu/src/v21b.rs`, `V5_SITE`/`V6_SITE` are `None`).
+`V5_SITE` (`0x1469811`) is wired through V21c's shared call-site hook (`apps/larp/src/v21c_hook.rs`) and `V6_SITE` (`0x0110_9bff`) through V21d's shared call-site hook (`crates/larp-hle/src/v21d.rs`), each using a single patch per `AGENTS.md` rule 10 with per-thread `(Site, PassRun, seq)` scoping (tagged at command-record time on the calling thread and drained on fence completion by `crates/larp-gpu/src/v21b_readback.rs`, compiled in both release and diagnostics builds) and periodic `v21b compare` reporting (including `hook_calls` and per-reason `skips`). On Machine B (`moesuito-dev/porto#620`, one observation at one host/SHA), V5's site (`0x1469811`) was observed as write-only (1 stage, 2 UAV table entries, 0 SRVs, 0 CBVs); this premise should be re-checked if a different driver or build diverges.
+
+**Triage rule for a first-compare mismatch:** a first-compare mismatch on a fresh armed boot is investigated as a capture/readback plumbing fault first, and only attributed to pass non-idempotency once the self-compare control (`self_compare_ok`, two independent readback copies of the same run compared against each other) is clean.
+
+**Not a performance mode:** running a pass twice doubles its work while armed, so no row taken with `LARP_V21B_COMPARE=1` is ever read as a performance row. Off by default: zero hooks installed and zero allocations when unset.
