@@ -49,27 +49,6 @@ pub(crate) fn all() -> Vec<HleModule> {
     if porto_menu::on() {
         tracing::info!("Porto menu: {} row(s) on the F10 page", porto_menu::ROWS.len());
     }
-    // porto: V29 every Porto switch's effective value and where it came from,
-    // once at startup: a run's log says which arm it measured, and a value
-    // saved from F10 cannot leak into an arm unnoticed (the task's rule that
-    // an A/B pins the user-facing switches).
-    {
-        let from_menu = crate::settings::porto_from_menu();
-        let menu_set: Vec<&str> = from_menu.iter().map(String::as_str).collect();
-        for row in porto_menu::ROWS {
-            let from_env = std::env::var(row.env).ok();
-            let v = porto_menu::effective(row, from_env.as_deref(), None, &menu_set);
-            tracing::info!(
-                switch = row.env,
-                value = v.value,
-                source = format_args!("{:?}", v.source),
-                "porto switch: {}={} ({:?})",
-                row.env,
-                v.value,
-                v.source
-            );
-        }
-    }
     vec![
         kernel::module(),
         xgameruntime::module(),

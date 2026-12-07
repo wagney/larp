@@ -218,6 +218,25 @@ pub fn parse(text: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// 1-based line numbers in `settings.ini`'s `text` that sit inside a `[porto]`
+/// section (excluding section headers), computed in a single O(n) pass.
+/// Strips a leading UTF-8 BOM the same way `larp-hle::settings::file::File::parse`
+/// does, so line numbers match `File::entries()`.
+pub fn porto_section_lines(text: &str) -> std::collections::BTreeSet<usize> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut in_porto = false;
+    for (idx, raw) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
+        let line = raw.split([';', '#']).next().unwrap_or("").trim();
+        let is_header = line.starts_with('[') && line.ends_with(']');
+        if is_header {
+            in_porto = line[1..line.len() - 1].trim().eq_ignore_ascii_case("porto");
+        } else if in_porto {
+            out.insert(idx + 1);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +529,22 @@ bvh_quality = default
             unregistered.is_empty(),
             "these Porto switches have no docs/fork/switches/<name>.md: {unregistered:?}"
         );
+    }
+
+    #[test]
+    fn porto_section_lines_matches_only_lines_under_porto() {
+        let text = "\u{FEFF}[picture]\nframe_rate = 60\n[porto]\nfg_pacing = 1\n; comment\n[untested]\nfg_pacing = 1\n[PORTO] ; inline comment\nanti_lag_2 = 1\n";
+        let lines = porto_section_lines(text);
+        assert!(!lines.contains(&0));
+        assert!(!lines.contains(&1)); // [picture]
+        assert!(!lines.contains(&2)); // frame_rate = 60
+        assert!(!lines.contains(&3)); // [porto] header
+        assert!(lines.contains(&4)); // fg_pacing = 1 in [porto]
+        assert!(lines.contains(&5)); // comment in [porto]
+        assert!(!lines.contains(&6)); // [untested] header
+        assert!(!lines.contains(&7)); // fg_pacing = 1 in [untested]
+        assert!(!lines.contains(&8)); // [PORTO] header with comment
+        assert!(lines.contains(&9)); // anti_lag_2 = 1 in [PORTO]
+        assert!(!lines.contains(&10)); // past EOF
     }
 }

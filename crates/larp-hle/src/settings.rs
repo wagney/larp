@@ -770,9 +770,15 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    // porto: V29 single O(n) pass over `[porto]` lines so the entry loop skips them (porto#687).
+    let porto_lines = if porto_menu::on() { porto_menu::porto_section_lines(&text) } else { Default::default() };
     for e in file.entries() {
         // Read by `larp run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
+            continue;
+        }
+        // porto: V29 `[porto]` keys belong to `porto_menu` (loaded below, porto#687).
+        if porto_lines.contains(&e.line) {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
@@ -1460,4 +1466,23 @@ fn the_boot_log_does_not_call_a_refused_file_value_file() {
         .expect("the row");
     assert_eq!(value, row.choices[0].0, "the switch runs at its default");
     assert_eq!(source, porto_menu::Source::Default, "a value load refused is not File");
+}
+
+#[test]
+fn porto_section_entries_are_skipped_by_option_reader() {
+    let text = "[picture]\nframe_rate = 60\nbogus_picture_key = 1\n[porto]\nfg_pacing = 1\n[untested]\nfg_pacing = 1\n";
+    let parsed = file::File::parse(text);
+    let porto_lines = porto_menu::porto_section_lines(text);
+    let unknown: Vec<(&str, usize)> = parsed
+        .entries()
+        .filter(|e| !LAYER_KEYS.contains(&e.key))
+        .filter(|e| !porto_lines.contains(&e.line))
+        .filter(|e| SETTINGS.iter().all(|s| s.key != e.key))
+        .map(|e| (e.key, e.line))
+        .collect();
+    assert_eq!(
+        unknown,
+        vec![("bogus_picture_key", 3), ("fg_pacing", 7)],
+        "[porto]'s fg_pacing (line 5) is skipped; unknown keys outside [porto] still warn"
+    );
 }
