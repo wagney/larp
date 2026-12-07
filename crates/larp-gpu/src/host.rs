@@ -14330,6 +14330,7 @@ mod meter_tests {
     /// finds a second gone by, and `since_logged` since the last logged line.
     fn second(meter: &mut Meter, hwnd: HWND, frames: u32, since_logged: Duration) {
         for _ in 1..frames {
+            meter.since = std::time::Instant::now(); // porto: larp#51, no second ends before the last frame, however slow the machine (one ended early takes the counters over fewer frames)
             meter.frame(hwnd);
         }
         let now = std::time::Instant::now();
