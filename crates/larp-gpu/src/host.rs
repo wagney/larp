@@ -2560,6 +2560,13 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// The V21c direct recorder's dispatch account on this list
+    /// (`crate::v21c_direct::Dispatches`): `record`ed at the recorded
+    /// `Dispatch`, `submit`ted when `Host::submit` hands the list to the
+    /// card, and reported as `lost` at `clear`/drop for any dispatch never
+    /// submitted.
+    /// // porto: V21c lost counter (moesuito-dev/porto#616).
+    pub(crate) v21c_dispatches: crate::v21c_direct::Dispatches,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -2579,6 +2586,16 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        // A detached list dropped with its queue (a `Held::Run` freed without
+        // running) never reached `clear`: report any V21c dispatch recorded
+        // but never submitted. Idempotent with `clear` (which resets first).
+        // porto: V21c lost counter (moesuito-dev/porto#616).
+        self.v21c_dispatches.take_and_report();
+    }
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -7061,6 +7078,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                v21c_dispatches: crate::v21c_direct::Dispatches::new(),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -10312,6 +10330,10 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
+                // The list is handed to the card: its recorded V21c dispatches
+                // are submitted, so a later clear reports none as lost.
+                // porto: V21c lost counter (moesuito-dev/porto#616).
+                list.submit_v21c_dispatches();
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -11144,6 +11166,11 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        // Any V21c dispatch recorded but never submitted is lost; a list whose
+        // dispatches all ran has `recorded == submitted`, so this reports
+        // nothing and resets the account for the next recording.
+        // porto: V21c lost counter (moesuito-dev/porto#616).
+        self.v21c_dispatches.take_and_report();
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -12264,6 +12291,15 @@ impl HostList {
     pub(crate) fn scratch_kept(&self) -> u64 {
         let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         scratch.chunks.iter().map(|c| c.1).sum()
+    }
+
+    /// Marks every V21c dispatch recorded so far on this list as handed to
+    /// the card. Called by `Host::submit` where the list is pushed for
+    /// `ExecuteCommandLists`; a list that is later cleared without this mark
+    /// reports its dispatches as `lost`.
+    // porto: V21c lost counter (moesuito-dev/porto#616).
+    pub(crate) fn submit_v21c_dispatches(&self) {
+        self.v21c_dispatches.submit();
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each

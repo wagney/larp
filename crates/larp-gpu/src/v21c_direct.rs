@@ -16,7 +16,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -787,6 +787,10 @@ impl crate::draw::State {
                 );
                 list.list.Dispatch(x, y, z);
             }
+            // +1 on the host list's dispatch account: reported as `lost` by
+            // `clear`/`drop` if the list is never submitted (porto#616, the
+            // real lost counter).
+            list.v21c_dispatches.record();
             LANDED.with(|l| l.set(true));
             if compare {
                 let started = Instant::now();
@@ -966,8 +970,75 @@ pub fn note_refused(why: DirectRefusal) {
     *s.refused.entry(why.name()).or_default() += 1;
 }
 
+/// Adds `n` V21c dispatches that were recorded onto a host list whose
+/// recording never reached the GPU to the window's `lost` counter. The
+/// single-event [`DirectRefusal::Lost`] path ([`note_refused`]) is unchanged.
+pub fn note_lost(n: u64) {
+    if n == 0 {
+        return;
+    }
+    HAS_ACTIVITY.store(true, Ordering::Relaxed);
+    STATS.lock().unwrap_or_else(|e| e.into_inner()).lost += n;
+}
+
 pub fn has_activity() -> bool {
     HAS_ACTIVITY.load(Ordering::Relaxed)
+}
+
+/// Three-stage dispatch accounting for one host list, so a dispatch recorded
+/// onto a list that is never handed to the card reports as `lost`.
+///
+/// - [`Dispatches::record`]: the recorder emitted a `Dispatch` onto the list.
+/// - [`Dispatches::submit`]: `Host::submit` handed the list to the card; every
+///   dispatch recorded so far is marked submitted. Called again only after a
+///   reset, so a snapshot is enough.
+/// - [`Dispatches::take_and_report`]: at `HostList::clear` (reset/release) and
+///   at the list's drop, any dispatch recorded but never submitted is reported
+///   as `lost` and the counters reset.
+///
+/// This is the real `lost` counter: a list the title resets without submitting,
+/// or a detached list dropped with its queue (a `Held::Run` freed), reports its
+/// unsubmitted dispatches, so `lost = 0` is evidence, not a test that cannot
+/// fail. The single-writer rule: one list is recorded by one title thread at a
+/// time, so `record` and `submit` never race on a list; `Relaxed` atomics hold
+/// because a list is read for `take_and_report` only after it is no longer
+/// recorded into or submitted.
+pub(crate) struct Dispatches {
+    recorded: AtomicU64,
+    submitted: AtomicU64,
+}
+
+impl Dispatches {
+    pub(crate) const fn new() -> Self {
+        Dispatches {
+            recorded: AtomicU64::new(0),
+            submitted: AtomicU64::new(0),
+        }
+    }
+
+    /// +1 for a V21c `Dispatch` recorded onto the list.
+    pub(crate) fn record(&self) {
+        self.recorded.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Marks every dispatch recorded so far as handed to the card. A list is
+    /// submitted at most once per reset (a submitted-again list is not run), so
+    /// copying the current `recorded` is enough.
+    pub(crate) fn submit(&self) {
+        self.submitted.store(self.recorded.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// Reports any dispatch recorded but never submitted as `lost`, then
+    /// resets both counters. Idempotent: a second call after a reset reports
+    /// nothing (the counters are already zero).
+    pub(crate) fn take_and_report(&self) {
+        let recorded = self.recorded.load(Ordering::Relaxed);
+        let submitted = self.submitted.load(Ordering::Relaxed);
+        let lost = recorded.saturating_sub(submitted);
+        self.recorded.store(0, Ordering::Relaxed);
+        self.submitted.store(0, Ordering::Relaxed);
+        note_lost(lost);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1072,12 +1143,77 @@ mod tests {
 
     #[test]
     fn a_lost_call_shows_on_the_report_line() {
-        // The only test that touches `STATS`, so the counts are its own.
+        let _guard = stats_lock();
+        let _ = take_report_line();
         note_refused(DirectRefusal::Lost);
         let line = take_report_line().expect("a lost call is activity");
         assert!(line.contains("lost=1"), "{line}");
         assert!(line.contains("recorded=0"), "{line}");
         assert!(line.contains("fallback=0"), "{line}");
+    }
+
+    /// Serializes the tests that read or write `STATS`: the global counter is
+    /// shared by every test of the process.
+    fn stats_lock() -> std::sync::MutexGuard<'static, ()> {
+        static STATS_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        STATS_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_lost_dispatch_reports_into_the_window() {
+        let _guard = stats_lock();
+        let _ = take_report_line();
+        // Nothing lost is not activity and changes nothing.
+        note_lost(0);
+        assert_eq!(take_report_line(), None);
+        note_lost(7);
+        let line = take_report_line().expect("lost dispatches are activity");
+        assert!(line.contains("lost=7"), "{line}");
+        assert!(line.contains("recorded=0"), "{line}");
+        assert!(line.contains("fallback=0"), "{line}");
+    }
+
+    /// The three-stage account: record 3, submit 0, take → 3 lost. This is the
+    /// "record 3, submit 0, clear, lost = 3" test the follow-up's reviewer
+    /// asked for, so a break between recording and reporting fails a test.
+    #[test]
+    fn recorded_but_never_submitted_dispatches_are_lost() {
+        let _guard = stats_lock();
+        let _ = take_report_line();
+        let d = Dispatches::new();
+        d.record();
+        d.record();
+        d.record();
+        d.take_and_report();
+        let line = take_report_line().expect("unsubmitted dispatches are activity");
+        assert!(line.contains("lost=3"), "{line}");
+    }
+
+    /// A list whose dispatches were all submitted reports nothing at clear.
+    #[test]
+    fn submitted_dispatches_are_not_lost() {
+        let _guard = stats_lock();
+        let _ = take_report_line();
+        let d = Dispatches::new();
+        d.record();
+        d.record();
+        d.submit();
+        d.take_and_report();
+        assert_eq!(take_report_line(), None);
+    }
+
+    /// A take reset is idempotent: a second clear after a reset reports nothing.
+    #[test]
+    fn take_and_report_is_idempotent() {
+        let _guard = stats_lock();
+        let _ = take_report_line();
+        let d = Dispatches::new();
+        d.record();
+        d.take_and_report();
+        let line = take_report_line().expect("one unsubmitted dispatch is activity");
+        assert!(line.contains("lost=1"), "{line}");
+        d.take_and_report();
+        assert_eq!(take_report_line(), None);
     }
 
     fn good_parts() -> PipeParts {
