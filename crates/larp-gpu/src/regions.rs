@@ -854,6 +854,11 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     });
 }
 
+/// The title's reservations as `(base, len)`, for V25's probe (`larp_hle::v25`). // porto: V25 (moesuito-dev/porto#658)
+pub fn title_reservations() -> Vec<(usize, usize)> { // porto: V25
+    REGIONS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|r| (r.base, r.len)).collect() // porto: V25
+} // porto: V25
+
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
     regions.iter().filter(|r| r.base <= at && at - r.base < r.len).min_by_key(|r| r.len)
 }

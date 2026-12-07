@@ -1534,6 +1534,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             "title memory: the title asked how much it uses"
         );
     }
+    if crate::v25::on() { crate::v25::asked(_which, stats.title_limit, stats.title_used, || physical().pages.len() * PAGE); } // porto: V25's probe (moesuito-dev/porto#658)
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
