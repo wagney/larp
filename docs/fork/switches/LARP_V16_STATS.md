@@ -5,5 +5,6 @@
 - **Owner:** @Xurimga
 - **PR:** #7
 - **Expires:** M26 + 14 days
+- **Menu:** no
 
 Part 1 measurement: DirectStorage CPU ms/frame (zlib vs BCPack, read, store), store hit rate, boot-to-world load time, and pre-arrival texture draw binds / unlanded mip views. Code in `crates/porto-v16`.

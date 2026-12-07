@@ -5,6 +5,7 @@
 - **Owner:** orchestrator
 - **PR:** #9
 - **Expires:** M26 + 14 days
+- **Menu:** yes (next start)
 
 Frame generation pacing: the first generated frame is shown by larp's pacer a step after the last rendered one (held a quarter step at most), not at the title's present; the interval is the mean of the last nine arrivals without hitches; the pacer spins the last 2 ms. Code in `crates/porto-fgpace`.
 

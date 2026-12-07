@@ -5,6 +5,7 @@
 - **Owner:** @lucassoarescode
 - **PR:** #18
 - **Expires:** M26 + 14 days
+- **Menu:** no
 
 One build for NVIDIA and AMD: with it on, the differences between upstream's two builds that are not chosen at start-up today (the translator's loop-exit and join-edge defaults, the integer-view mark in the table of strides, the host view heap's size and so the replacement set) follow the adapter's vendor, read once where larp already reads it (`host.rs`, `set_host_amd`). Off: this fork's `main`, upstream's AMD build, unchanged.
 

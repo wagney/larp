@@ -5,6 +5,7 @@
 - **Owner:** @julianu37
 - **PR:** #29
 - **Expires:** M26 + 14 days
+- **Menu:** no
 
 The margin the layer keeps back from the card's budget, so the memory larp does not count (the runtime's, the driver's, DLSS's, the swap chain, the descriptor heaps) has room. The target the layer aims to stay under is the budget less this margin (`crates/larp-gpu/src/cardmem.rs`, `Figures::target`).
 

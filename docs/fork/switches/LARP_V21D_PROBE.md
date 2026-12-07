@@ -5,6 +5,7 @@
 - **Owner:** @LightzzN0C0DE
 - **PR:** #22
 - **Expires:** M26 + 14 days
+- **Menu:** no
 
 Counters only, for the probe's stop rule at V6's draw call site (`+0x1109bff`, the full-screen draw of 3 vertices):
 - the site's bytes, checked against V6's window hash;

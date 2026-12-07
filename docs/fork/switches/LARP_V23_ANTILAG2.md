@@ -5,6 +5,7 @@
 - **Owner:** @LightzzN0C0DE
 - **PR:** #12
 - **Expires:** M26 + 14 days
+- **Menu:** yes (next start)
 
 `1`: AMD Anti-Lag 2 through the AMD driver (`crates/larp-gpu/src/antilag2.rs`): the driver's delay just before the title's game tick, where Reflex sleeps, and the end-of-frame mark at the title's present. Without an AMD driver it logs one warning and does nothing. Unset or `0`: nothing is called.
 

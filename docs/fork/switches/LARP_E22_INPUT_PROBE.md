@@ -5,6 +5,7 @@
 - **Owner:** @julianu37
 - **PR:** (this PR)
 - **Expires:** when porto#667's lesson is in the harness, or 14 days
+- **Menu:** no
 
 Prints one line each time the reason the title's input is blocked changes: `menu` (larp's settings menu owns it) or `holding_input` (the startup pipeline hold, which zeroes every pad before the title sees it). Nothing else, and nothing when off.
 

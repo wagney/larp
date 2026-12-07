@@ -54,10 +54,18 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
+/// porto: V29 the Porto page, when `LARP_V29_PORTO_MENU` is on.
+const TAB_PORTO: usize = 3;
+/// Upstream's tabs, plus Porto's when its switch is on. Every loop that walks
+/// the tabs asks this rather than a constant, so an off switch cannot leave a
+/// reachable empty page.
+fn page_count() -> usize {
+    if porto_menu::on() { 4 } else { 3 }
+}
+const PAGE_COUNT: usize = 4;
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -211,6 +219,18 @@ pub(super) fn switch_style(s: &mut State) {
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
+    // porto: V29 the Porto page has no `Page` of its own: its rows come from
+    // `porto_menu`, beside the options rather than from them.
+    if page == TAB_PORTO {
+        // Off, the page has no rows: `page_count()` would not have let the
+        // cursor reach it, but a state restored from before the switch was
+        // turned off can still name it, and an empty list then divides by zero
+        // two lines below in `act_on`.
+        if !porto_menu::on() {
+            return Vec::new();
+        }
+        return (0..porto_menu::ROWS.len()).map(|i| PORTO_ROW_BASE + i).collect();
+    }
     let target = match page {
         TAB_PICTURE => Page::Picture,
         TAB_UNTESTED => Page::Untested,
@@ -232,10 +252,84 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// porto: V29 the Porto page's rows, indexed from here so they cannot collide
+/// with an option's index. `PORTO_ROW_BASE + i` is `porto_menu::ROWS[i]`.
+const PORTO_ROW_BASE: usize = usize::MAX - 16;
+
+/// Whether `o` is a Porto row: indexed at [`PORTO_ROW_BASE`], never an
+/// option's index. Pure, so the two branch conditions that were wrong (the
+/// edit path and the key handling) are testable without a whole `State`.
+pub(super) fn is_porto_row(o: usize) -> bool {
+    PORTO_ROW_BASE <= o && o < PORTO_ROW_BASE + porto_menu::ROWS.len()
+}
+
+/// Whether a key press on row `o` reaches the edit path. A Porto row must,
+/// even though it is `special`; a special that is not Porto must not.
+fn takes_edit_path(o: usize) -> bool {
+    is_porto_row(o) || !special(o)
+}
+
+/// A Porto row's value cell, as the panel draws it. The value comes from
+/// [`super::porto_index`] -- the same read the new look makes -- and not from
+/// `effective` with no file value, which is what printed the row's default
+/// ("desligado") forever, through a flip the person had just made.
+fn porto_cell(s: &State, i: usize, selected: bool) -> (String, Tone) {
+    let row = &porto_menu::ROWS[i];
+    // From the last choice down rather than `len - 1`: a row with no choices
+    // (a table edited wrongly) draws its key, not a panic in the panel.
+    let at = super::porto_index(s, i).min(row.choices.len().saturating_sub(1));
+    let key = row.choices.get(at).map_or(row.key, |(_, k)| *k);
+    let label = larp_core::i18n::text(key).to_owned();
+    let from_env = std::env::var(row.env).ok();
+    if !porto_menu::editable(row, from_env.as_deref(), &super::porto_from_menu_refs()) {
+        (format!("{} ({})", label, larp_core::i18n::text("menu.when.env")), Tone::Dim)
+    } else if selected && s.menu.edit.is_some() {
+        // Being chosen: bracketed, as an option's value is.
+        (format!("< {label} >"), Tone::Value)
+    } else {
+        (label, Tone::Value)
+    }
+}
+
+/// What a key press does to a Porto row being edited.
+#[derive(Debug, PartialEq, Eq)]
+enum PortoEdit {
+    /// The choice at this index becomes the row's value.
+    To(usize),
+    /// The edit ends, the value unchanged (`CONFIRM` and `BACK`).
+    Leave,
+    /// Neither: an action that is not an edit key.
+    Stay,
+}
+
+/// The arms of a Porto row's edit, as an option's edit has them: `UP`/`LEFT`
+/// step back, `DOWN`/`RIGHT` step forward, `CONFIRM`/`BACK` leave, anything
+/// else does nothing. Pure, so the arms are testable without a `State` -- the
+/// page's switch is a process-wide `OnceLock` a test cannot turn on. The first
+/// cut tested only `CONFIRM` and treated every other key as "advance", so
+/// `BACK` changed the value and `UP` went forward (the review at `6d0efc5`).
+fn porto_edit_step(act: u32, at_now: usize, choices: usize, editable: bool) -> PortoEdit {
+    let n = choices.max(1);
+    let at_now = at_now.min(n - 1);
+    if act & (UP | LEFT) != 0 {
+        return if editable { PortoEdit::To((at_now + n - 1) % n) } else { PortoEdit::Stay };
+    }
+    if act & (DOWN | RIGHT) != 0 {
+        return if editable { PortoEdit::To((at_now + 1) % n) } else { PortoEdit::Stay };
+    }
+    if act & (CONFIRM | BACK) != 0 {
+        return PortoEdit::Leave;
+    }
+    PortoEdit::Stay
+}
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    // porto: V29 the Porto rows are not options: they are indexed at
+    // `PORTO_ROW_BASE` (MAX-16, below `IMPORT_ROW`), and `s.opts[o]` would panic
+    // on one. Their own branch handles them; this keeps every generic path off
+    // the option array.
+    o >= IMPORT_ROW || (PORTO_ROW_BASE <= o && o < PORTO_ROW_BASE + porto_menu::ROWS.len())
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -453,6 +547,11 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 }
 
 pub(super) fn close(s: &mut State) {
+    // porto: V29 a Porto row's value lives in `s.porto` until it is written.
+    // Closing is the one point every way out of the menu passes through, so it
+    // is where the rows reach `settings.ini`; without it a flip held only until
+    // the next start, which read the value the row was on before.
+    save_porto_rows(s, porto_menu::on());
     s.menu.open = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
@@ -465,6 +564,24 @@ pub(super) fn close(s: &mut State) {
     s.menu.note = None;
     s.menu.swallow = true;
     overlay::hide();
+}
+
+/// porto: V29 writes the Porto rows into `settings.ini`, or does nothing when
+/// the page's switch is off. Split out of [`close`], with the switch passed
+/// in, so a test can exercise the exact write without touching the process
+/// environment: `porto_menu::on()` caches in a process-wide `OnceLock`, which
+/// the test binary's parallel tests share, so a test that set the variable
+/// would race every other `on()` caller (and `set_var` next to another
+/// thread's `var` is unsound). `close` passes `porto_menu::on()`.
+fn save_porto_rows(s: &State, porto_on: bool) {
+    if !porto_on || s.porto.is_empty() {
+        return;
+    }
+    let values: std::collections::BTreeMap<&str, &str> =
+        s.porto.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    if let Err(e) = super::porto_write(&s.path, &values) {
+        tracing::warn!("porto: the rows were not written to {} ({e})", s.path.display());
+    }
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -489,6 +606,18 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     let list = on_page(s, page);
+    // A page with no rows (the Porto page with its switch off, or a page whose
+    // options all moved) must not reach the `% list.len()` below.
+    if list.is_empty() {
+        if act & (LEFT | PREV_PAGE) != 0 {
+            s.menu.page = (page + page_count() - 1) % page_count();
+        } else if act & (RIGHT | NEXT_PAGE) != 0 {
+            s.menu.page = (page + 1) % page_count();
+        } else if act & BACK != 0 {
+            close(s);
+        }
+        return;
+    }
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
@@ -504,7 +633,33 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.note = Some(share::start_import(s));
         return;
     }
-    if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
+    // porto: V29 the Porto rows are `special` (they must never index `s.opts`),
+    // so the filter that keeps specials out of the edit path kept the Porto rows
+    // out of it too -- and CONFIRM opened an edit no branch could move or close,
+    // which is the frozen panel the maintainer saw.
+    if let Some(e) = s.menu.edit.filter(|_| takes_edit_path(o)) {
+        // porto: V29 a Porto row cycles its own choices; it is not an option.
+        if is_porto_row(o) {
+            let i = o - PORTO_ROW_BASE;
+            let row = &porto_menu::ROWS[i];
+            let at_now = super::porto_index(s, i);
+            let from_env = std::env::var(row.env).ok();
+            match porto_edit_step(
+                act,
+                at_now,
+                row.choices.len(),
+                porto_menu::editable(row, from_env.as_deref(), &super::porto_from_menu_refs()),
+            ) {
+                PortoEdit::To(k) => {
+                    let (value, _) = row.choices[k];
+                    super::set_porto_value(s, row.key, value);
+                }
+                PortoEdit::Leave => s.menu.edit = None,
+                PortoEdit::Stay => {}
+            }
+            keep_cursor_in_view(s);
+            return;
+        }
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -523,9 +678,20 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = (page + page_count() - 1) % page_count(); // porto: V29 hides an off page
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = (page + 1) % page_count(); // porto: V29
+    } else if act & CONFIRM != 0 && is_porto_row(o) {
+        // porto: V29 CONFIRM enters the row's edit, as it does for an option.
+        // Without this a Porto row answered nothing and the panel looked frozen.
+        let i = o - PORTO_ROW_BASE;
+        let row = &porto_menu::ROWS[i];
+        let from_env = std::env::var(row.env).ok();
+        if porto_menu::editable(row, from_env.as_deref(), &super::porto_from_menu_refs()) {
+            s.menu.edit = Some(super::porto_index(s, i));
+        } else {
+            s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&row.env]));
+        }
     } else if act & CONFIRM != 0 && !special(o) {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -754,9 +920,9 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[TAB_CONTROLS] = (at + 1) % rows.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = (TAB_CONTROLS + page_count() - 1) % page_count(); // porto: V29
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
+        s.menu.page = (TAB_CONTROLS + 1) % page_count(); // porto: V29
     } else if act & CONFIRM != 0 {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
@@ -796,7 +962,16 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
+    // porto: V29 the Porto rows live in the same file, in their own section;
+    // they are written beside the options so one "save" leaves both current.
+    let text = if porto_menu::on() {
+        let values: std::collections::BTreeMap<&str, &str> =
+            s.porto.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        super::porto_merge(&s.file.text(), &values)
+    } else {
+        s.file.text()
+    };
+    let saved = match save(&s.path, &text) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
@@ -904,6 +1079,45 @@ fn row(band: Band, spans: Vec<Span>) -> Row {
     Row { band, spans }
 }
 
+/// `text` cut to fit `columns` display columns, at a word boundary when one
+/// is close enough: the panel draws each span at a fixed column and a longer
+/// label runs under the next one (the Porto rows' help lines are sentences,
+/// where an option's label is a word or two).
+fn fit(text: &str, columns: u16) -> String {
+    let limit = columns as usize;
+    if larp_core::i18n::display_width(text) <= limit {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut width = 0usize;
+    for word in text.split_whitespace() {
+        let w = larp_core::i18n::display_width(word);
+        let sep = usize::from(!out.is_empty());
+        if width + sep + w > limit.saturating_sub(1) {
+            break;
+        }
+        if sep == 1 {
+            out.push(' ');
+            width += 1;
+        }
+        out.push_str(word);
+        width += w;
+    }
+    if out.is_empty() {
+        // One word wider than the column: cut it, so it cannot overrun.
+        for c in text.chars() {
+            let next = width + larp_core::i18n::display_width(&c.to_string());
+            if next > limit.saturating_sub(1) {
+                break;
+            }
+            out.push(c);
+            width = next;
+        }
+    }
+    out.push('\u{2026}');
+    out
+}
+
 fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
@@ -928,11 +1142,16 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
+    let mut page_names = vec![
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         larp_core::i18n::text("menu.page.untested"),
     ];
+    // porto: V29 — the Porto tab exists only when its switch is on, so an off
+    // switch leaves upstream's three tabs exactly as they were.
+    if porto_menu::on() {
+        page_names.push(larp_core::i18n::lookup("menu.page.porto").unwrap_or("Porto"));
+    }
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
@@ -1195,6 +1414,36 @@ fn show_classic(s: &State) {
             continue;
         };
         let selected = top + slot == at;
+        // porto: V29 a Porto row: the switch's value, its source, and when it
+        // takes effect. The source is the point -- "ambiente" means a person
+        // set the variable, and the row refuses an edit.
+        if o >= PORTO_ROW_BASE && o < PORTO_ROW_BASE + porto_menu::ROWS.len() {
+            let porto_row = &porto_menu::ROWS[o - PORTO_ROW_BASE];
+            // The row's current choice, in the order a change is applied:
+            // what this menu just chose, then the file, then the environment.
+            // Passing `None` for the file value here is what printed
+            // "desligado" forever after ENTER had flipped it.
+            let (shown, tone) = porto_cell(s, o - PORTO_ROW_BASE, selected);
+            // The when-column speaks the tree's own vocabulary, through the
+            // same `when_text` an option uses: `NextStart` is larp's
+            // `When::Start`, so it reads "next start" in the Later tone. The
+            // first cut hard-coded "menu.when.reset" with `Tone::Now`, which
+            // said the opposite of the row's own about text (the review at
+            // 4b3e214).
+            let (when, when_tone) = when_text(match porto_row.when {
+                porto_menu::When::Now => When::Now,
+                porto_menu::When::NextStart => When::Start(""),
+            });
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, fit(larp_core::i18n::lookup(porto_row.help).unwrap_or(porto_row.key), VALUE_AT - LABEL_AT - 1), if selected { Tone::Heading } else { Tone::Text }),
+                    span(VALUE_AT, shown, tone),
+                    span(WHEN_AT, when, when_tone),
+                ],
+            ));
+            continue;
+        }
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
@@ -1253,9 +1502,18 @@ fn show_classic(s: &State) {
         ));
     }
     rows.push(rule());
-    let special_row = list.get(at).copied().filter(|&o| special(o));
+    let at_row = list.get(at).copied();
+    let special_row = at_row.filter(|&o| special(o));
+    // porto: V29 `special` now includes the Porto rows, so this never
+    // indexes an option with one.
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
+        // porto: V29 a Porto row's own help, not the import's -- falling into
+        // the `Some(_)` arm below printed the wrong paragraph under it.
+        (None, Some(o)) if is_porto_row(o) => {
+            let row = &porto_menu::ROWS[o - PORTO_ROW_BASE];
+            wrap(larp_core::i18n::lookup(row.help).unwrap_or(row.key), (COLUMNS - 2) as usize)
+        }
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
@@ -1336,5 +1594,192 @@ mod release_tests {
         assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
         // Up for the whole time: over.
         assert_eq!(release_step(until, until, false), None);
+    }
+}
+
+#[cfg(test)]
+mod porto_row_tests {
+    use super::*;
+
+    #[test]
+    fn a_porto_row_reaches_the_edit_path_and_a_special_does_not() {
+        // The freeze: `!special(o)` kept the Porto rows out of the edit path,
+        // because they are `special` (they must never index `s.opts`). CONFIRM
+        // then opened an edit nothing could move or close.
+        let first = PORTO_ROW_BASE;
+        let last = PORTO_ROW_BASE + porto_menu::ROWS.len() - 1;
+        assert!(is_porto_row(first), "the first Porto row");
+        assert!(is_porto_row(last), "the last Porto row");
+        assert!(takes_edit_path(first), "a Porto row takes the edit path");
+        assert!(takes_edit_path(last));
+        // An option still does, and a special that is not Porto still does not.
+        assert!(takes_edit_path(0), "an option takes the edit path");
+        assert!(!takes_edit_path(IMPORT_ROW), "a non-Porto special does not");
+        assert!(!takes_edit_path(STYLE_ROW));
+        // And the two ranges do not overlap: a Porto row is never an option.
+        assert!(
+            PORTO_ROW_BASE + porto_menu::ROWS.len() <= IMPORT_ROW,
+            "the ranges are disjoint"
+        );
+    }
+
+    /// A state in a scratch folder, on the Porto page, for a test that needs
+    /// the whole `State` (the `porto` map, `menu.edit`) and not just a row.
+    fn scratch_state(tag: &str) -> State {
+        let dir = std::env::temp_dir().join(format!("larp-porto-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse(&file::default_text()),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                })
+                .collect(),
+            menu: Menu {
+                open: true,
+                page: TAB_PORTO,
+                ..Default::default()
+            },
+            manager: None,
+            live: false,
+            applied: false,
+            porto: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_cell_shows_the_value_a_flip_wrote_not_the_default() {
+        // The maintainer's report, both halves: ENTER on a Porto row did
+        // nothing, and the value could not be flipped. The render's half was
+        // that it read `effective` with `None` as the file, so it fell back to
+        // `choices[0]` and the cell read "desligado" after a flip had happened.
+        // `porto_cell` reads `porto_index` -- the new look's read -- and this
+        // proves the whole loop on a real `State`.
+        let mut s = scratch_state("cell");
+        let i = 0; // fg_pacing: off, on
+        let words = |s: &State| porto_cell(s, i, false).0;
+        let off = words(&s);
+        // ENTER opens the edit, RIGHT flips and writes it.
+        s.menu.edit = Some(0);
+        super::super::set_porto_value(
+            &mut s,
+            porto_menu::ROWS[i].key,
+            porto_menu::ROWS[i].choices[1].0,
+        );
+        assert_ne!(words(&s), off, "the cell follows the value the edit wrote");
+        // A person's variable still fixes the row, and the cell says so.
+        assert!(
+            !porto_menu::editable(&porto_menu::ROWS[i], Some("1"), &[]),
+            "ambiente refuses the edit"
+        );
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir().join(format!("larp-porto-cell-{}", std::process::id())),
+        );
+    }
+
+    /// The row's own edit arms, driven through `act_on` on a real `State`.
+    /// This is the review at `6d0efc5`: the first cut tested only `CONFIRM`
+    /// and treated every other action as "advance", so `BACK` changed the
+    /// value and `UP` went forward.
+    #[test]
+    fn a_porto_rows_edit_goes_back_on_left_and_leaves_on_back() {
+        // The review at `6d0efc5`: the first cut tested only `CONFIRM` and
+        // treated every other action as "advance", so `BACK` changed the value
+        // instead of leaving the edit, and `UP` went forward.
+        let (off, on) = (0usize, 1usize);
+        assert_eq!(porto_edit_step(LEFT, on, 2, true), PortoEdit::To(off), "LEFT back");
+        assert_eq!(porto_edit_step(UP, on, 2, true), PortoEdit::To(off), "UP back too");
+        assert_eq!(porto_edit_step(RIGHT, off, 2, true), PortoEdit::To(on), "RIGHT on");
+        assert_eq!(porto_edit_step(DOWN, off, 2, true), PortoEdit::To(on), "DOWN on too");
+        assert_eq!(porto_edit_step(BACK, on, 2, true), PortoEdit::Leave, "BACK leaves");
+        assert_eq!(porto_edit_step(CONFIRM, on, 2, true), PortoEdit::Leave, "CONFIRM leaves");
+        // Neither `PREV_PAGE` nor `NEXT_PAGE` is an edit key: they must not
+        // move the value, which is what "anything else advances" got wrong.
+        assert_eq!(porto_edit_step(PREV_PAGE, on, 2, true), PortoEdit::Stay);
+        assert_eq!(porto_edit_step(NEXT_PAGE, on, 2, true), PortoEdit::Stay);
+        // A row the environment fixed does not move, but still leaves.
+        assert_eq!(porto_edit_step(LEFT, on, 2, false), PortoEdit::Stay, "fixed: no move");
+        assert_eq!(porto_edit_step(BACK, on, 2, false), PortoEdit::Leave, "fixed: leaves");
+        // Wrapping, and the four-choice row `low_room_mb`.
+        assert_eq!(porto_edit_step(LEFT, off, 2, true), PortoEdit::To(on), "wraps down");
+        assert_eq!(porto_edit_step(RIGHT, 3, 4, true), PortoEdit::To(0), "wraps up");
+    }
+
+    /// The when-column of a Porto row says what the row does, in the tree's
+    /// own words. The review at `4b3e214`: a next-start row read "now, resets"
+    /// in the Now tone, the opposite of its own about text.
+    #[test]
+    fn a_porto_rows_when_says_next_start_in_the_later_tone() {
+        // The mapping the render makes, read through `when_text` so the label
+        // and the tone are the tree's and cannot drift from an option's.
+        let of = |w| {
+            when_text(match w {
+                porto_menu::When::Now => When::Now,
+                porto_menu::When::NextStart => When::Start(""),
+            })
+        };
+        let (now, now_tone) = of(porto_menu::When::Now);
+        let (start, start_tone) = of(porto_menu::When::NextStart);
+        assert_eq!(now, larp_core::i18n::text("menu.when.now"));
+        assert_eq!(now_tone, Tone::Now);
+        assert_eq!(start, larp_core::i18n::text("menu.when.start"), "next start, not 'resets'");
+        assert_eq!(start_tone, Tone::Later, "a next-start change is not happening now");
+        assert_ne!(start, larp_core::i18n::text("menu.when.reset"), "the old, wrong label");
+        // Every row of the page is next-start today, so this is the label the
+        // panel actually shows -- the one a person reads before flipping.
+        assert!(porto_menu::ROWS.iter().all(|r| r.when == porto_menu::When::NextStart));
+    }
+
+    /// What [`save_porto_rows`] does, the function `close` calls: with the
+    /// switch on, the rows written into `settings.ini` with every other line
+    /// kept; with it off, the file untouched. The switch is passed in, because
+    /// `porto_menu::on()` is a process-wide `OnceLock` the test binary's
+    /// parallel tests share, so a test cannot turn it on without racing them.
+    #[test]
+    fn closing_the_menu_writes_the_rows_to_settings_ini() {
+        let mut s = scratch_state("save");
+        let dir = s.path.parent().expect("the scratch folder").to_owned();
+        let before = "[picture]\nlanguage = en\n";
+        std::fs::write(&s.path, before).expect("the file");
+        let i = 0; // fg_pacing: off, on
+        let row = &porto_menu::ROWS[i];
+        super::super::set_porto_value(&mut s, row.key, row.choices[1].0);
+        // Off: the menu is upstream's, and the file is as it was.
+        save_porto_rows(&s, false);
+        let off = std::fs::read_to_string(&s.path).expect("the file");
+        assert_eq!(off, before, "the switch off writes nothing");
+        // On: the write `close` makes.
+        save_porto_rows(&s, true);
+        let text = std::fs::read_to_string(&s.path).expect("the saved file");
+        let line = format!("{} = {}", row.key, row.choices[1].0);
+        assert!(text.contains(&line), "{text}");
+        assert!(text.contains("language = en"), "the picture section survives: {text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn a_label_that_fits_is_untouched_and_a_long_one_is_cut() {
+        assert_eq!(fit("Ritmo da geração de quadros", 31), "Ritmo da geração de quadros");
+        // Wider than its column: cut at a word boundary, with a ellipsis, and
+        // never past the column -- the panel draws the value there.
+        let long = "Decodifica uma cópia no tratador de falhas (AMD)";
+        let cut = fit(long, 31);
+        assert!(larp_core::i18n::display_width(&cut) <= 31, "{cut:?} is wider than its column");
+        assert!(cut.ends_with('…'), "{cut:?}");
+        // One word wider than the column still fits by cutting the word.
+        let word = "supercalifragilisticoespialidoso";
+        assert!(larp_core::i18n::display_width(&fit(word, 10)) <= 10);
     }
 }

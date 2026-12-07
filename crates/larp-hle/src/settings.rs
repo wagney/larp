@@ -157,6 +157,8 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// porto: V29 the Porto rows' chosen values, by row key.
+    porto: std::collections::BTreeMap<String, String>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -524,7 +526,178 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
-/// Writes the file's text, through a new file put in its place.
+// porto: V29 (LARP_V29_PORTO_MENU, off) -- the Porto page's values, kept in a
+// `[porto]` section of `settings.ini`. The section is read and written through
+// `porto_menu`, which knows the rows and their choices; nothing else in the
+// file is touched.
+
+/// porto: V29 each row's value and its source for the boot log, from the
+/// `[porto]` file values and the variables the menu itself wrote. Pure over
+/// those two, so the log's answer is testable without `load` and its globals.
+///
+/// A file value the row does not offer is left out, as `load` leaves it out of
+/// the environment: the switch runs at its default then, and the log must not
+/// call that value `File`.
+///
+/// **The file's value must be passed**, not `None`: with `None` `effective`
+/// can never answer `File`, so a row read out of `settings.ini` was logged as
+/// `Default` -- the one thing a reader checking a run's settings must not be
+/// told.
+fn porto_run_sources(
+    from_file: &std::collections::BTreeMap<String, String>,
+    menu_set: &[&'static str],
+) -> Vec<(&'static porto_menu::Row, String, porto_menu::Source)> {
+    let mut out = Vec::with_capacity(porto_menu::ROWS.len());
+    for row in porto_menu::ROWS {
+        let env = std::env::var(row.env).ok();
+        let file = from_file
+            .get(row.key)
+            .map(String::as_str)
+            .filter(|v| row.choices.iter().any(|(c, _)| c == v));
+        let v = porto_menu::effective(row, env.as_deref(), file, menu_set);
+        out.push((row, v.value.to_owned(), v.source));
+    }
+    out
+}
+
+/// The Porto rows' values in `settings.ini`, read from the file's text.
+pub fn porto_values(path: &Path) -> std::collections::BTreeMap<String, String> {
+    if !porto_menu::on() {
+        return Default::default();
+    }
+    match std::fs::read_to_string(path) {
+        Ok(text) => porto_menu::parse(&text),
+        Err(_) => Default::default(),
+    }
+}
+
+/// Writes the Porto rows into `settings.ini`'s `[porto]` section, leaving
+/// every other line as it was: the section is replaced in place, or appended
+/// when the file has none.
+pub fn porto_save(
+    path: &Path,
+    values: &std::collections::BTreeMap<&str, &str>,
+) -> std::io::Result<()> {
+    if !porto_menu::on() {
+        return Ok(());
+    }
+    porto_write(path, values)
+}
+
+/// [`porto_save`]'s write without its switch check, for a caller that checked
+/// the switch itself (`menu::save_porto_rows`, which a test calls with the
+/// switch given, because `porto_menu::on()` is read once per process).
+pub fn porto_write(
+    path: &Path,
+    values: &std::collections::BTreeMap<&str, &str>,
+) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    save(path, &porto_merge(&text, values))
+}
+
+/// `settings.ini`'s text with its `[porto]` section replaced by `values`, every
+/// other line kept. Split from [`porto_save`] so the text handling is tested
+/// without the switch, which is read once per process.
+pub fn porto_merge(
+    text: &str,
+    values: &std::collections::BTreeMap<&str, &str>,
+) -> String {
+    let section = porto_menu::render(values);
+    let mut out = String::with_capacity(text.len() + section.len());
+    let mut in_porto = false;
+    let mut wrote = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let heading_porto = trimmed[1..trimmed.len() - 1].trim().eq_ignore_ascii_case("porto");
+            if heading_porto {
+                // Our section is replaced whole by `render`, heading and all --
+                // once. A hand-edited file with a second `[porto]` heading loses
+                // that one: writing it twice would leave two sections naming
+                // the same rows.
+                if !wrote {
+                    out.push_str(&section);
+                    wrote = true;
+                }
+                in_porto = true;
+                continue;
+            }
+            in_porto = false;
+        }
+        if in_porto {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !wrote {
+        // `text.lines()` drops each terminator and every line is copied with
+        // one, so `out` ends with `\n` whenever it is not empty -- the blank
+        // line that used to be guarded for here cannot occur.
+        out.push_str(&section);
+    }
+    out
+}
+
+// porto: V29 the variables this menu wrote at start, so the page does not show
+// its own choice as "ambiente" (`set_by_menu`, extra.rs:255, has the same job
+// for larp's own next-start options).
+static PORTO_FROM_MENU: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn set_porto_from_menu(env: &str) {
+    let mut m = PORTO_FROM_MENU.lock().unwrap_or_else(|e| e.into_inner());
+    if !m.iter().any(|e| e == env) {
+        m.push(env.to_owned());
+    }
+}
+
+/// The variables this menu wrote, as the page's `effective` expects them.
+pub fn porto_from_menu() -> Vec<String> {
+    PORTO_FROM_MENU.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// [`porto_from_menu`] borrowed, which is the shape `effective` takes.
+/// The page calls this per redraw, so it is not copied into a second `Vec`
+/// of `String`s beyond this one.
+pub fn porto_from_menu_refs() -> Vec<&'static str> {
+    // The list is short (one entry per row) and lives for the process: leak the
+    // strings once so the borrows are `'static`.
+    static REFS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    REFS.get_or_init(|| {
+        porto_from_menu()
+            .into_iter()
+            .map(|s| &*Box::leak(s.into_boxed_str()))
+            .collect()
+    })
+    .clone()
+}
+
+// porto: V29 the Porto rows' chosen values, in memory until the file is saved.
+/// The value chosen for row `i`, as the index of its choice.
+pub fn porto_index(s: &State, i: usize) -> usize {
+    let Some(row) = porto_menu::ROWS.get(i) else { return 0 };
+    // A value the menu itself wrote at start is in the environment **and** in
+    // `s.porto`; the one the person just chose must win over the stale copy of
+    // the old one, which means `effective` has to be told which variables are
+    // the menu's. Without this, editing a menu-loaded row changed nothing: the
+    // environment always won.
+    let chosen = s.porto.get(row.key).map(String::as_str);
+    let menu_set = porto_from_menu_refs();
+    if chosen.is_some() && menu_set.iter().any(|e| *e == row.env) {
+        // The row is the menu's to set: its chosen value is the answer.
+        let v = chosen.unwrap_or_default();
+        return row.choices.iter().position(|(c, _)| *c == v).unwrap_or(0);
+    }
+    let from_env = std::env::var(row.env).ok();
+    let v = porto_menu::effective(row, from_env.as_deref(), chosen, &menu_set);
+    row.choices.iter().position(|(c, _)| *c == v.value).unwrap_or(0)
+}
+
+/// Chooses `value` for `key`, in memory; the file is written on save.
+pub fn set_porto_value(s: &mut State, key: &'static str, value: &str) {
+    s.porto.insert(key.to_owned(), value.to_owned());
+}
+
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
@@ -673,6 +846,43 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    // porto: V29 the `[porto]` section, read here and put into the environment
+    // for the switches' own `OnceLock`s to find, unless a variable already
+    // names it. `set_by_menu` marks the ones this wrote, so the page does not
+    // call them "ambiente" -- they are the menu's own choice.
+    let porto = if porto_menu::on() {
+        let values = porto_menu::parse(&std::fs::read_to_string(&path).unwrap_or_default());
+        for row in porto_menu::ROWS {
+            let Some(value) = values.get(row.key).filter(|v| {
+                // Only a choice the row offers, so a stray line cannot set a
+                // variable to something the switch does not take.
+                row.choices.iter().any(|(c, _)| c == v)
+            }) else {
+                continue;
+            };
+            if std::env::var_os(row.env).is_none() {
+                // SAFETY: called once, before any thread reads the environment
+                // for these switches (`load` runs before the title starts).
+                unsafe { std::env::set_var(row.env, value) };
+                set_porto_from_menu(row.env);
+            }
+        }
+        // porto: V29 the run log carries every row's value and where it came
+        // from, so a row's numbers are citable (the task file's criterion; the
+        // harness pins the switches per arm and this is what a reader checks
+        // them against).
+        for (row, value, source) in porto_run_sources(&values, &porto_from_menu_refs()) {
+            tracing::info!(
+                switch = row.env,
+                value,
+                source = ?source,
+                "porto: a row's value for this run"
+            );
+        }
+        values
+    } else {
+        Default::default()
+    };
     *state() = Some(State {
         path,
         file,
@@ -681,6 +891,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        porto,
     });
 }
 
@@ -1139,4 +1350,114 @@ mod tests {
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn porto_save_leaves_every_other_section_alone() {
+    // The task file's criterion: the `[porto]` section is read and written
+    // without touching larp's own sections or comments.
+    // `porto_save` returns early when the page is off, and `on()` is a
+    // `OnceLock` read once per process: a test that set the variable would be
+    // racing that read. The function's own guard is `porto_menu::on()`; what
+    // this tests is the text handling, so it calls `render`/`parse` through the
+    // same path the on-case takes.
+    let dir = std::env::temp_dir().join(format!("porto-v29-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temp dir");
+    let path = dir.join("settings.ini");
+    std::fs::write(
+        &path,
+        "; a comment of the user's\n[picture]\nlanguage = en\n\n[untested]\nbvh_quality = default\n",
+    )
+    .expect("the file written");
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("fg_pacing", "1");
+    let text = porto_merge(&std::fs::read_to_string(&path).expect("read"), &values);
+    std::fs::write(&path, &text).expect("the save");
+    assert!(text.contains("[picture]"), "picture survives: {text}");
+    assert!(text.contains("language = en"), "its value survives: {text}");
+    assert!(text.contains("; a comment of the user's"), "the comment survives: {text}");
+    assert!(text.contains("[untested]"), "untested survives: {text}");
+    assert!(text.contains("[porto]\nfg_pacing = 1"), "our section is written: {text}");
+    // Written twice, the section is replaced, not duplicated.
+    let again = porto_merge(&text, &values);
+    assert_eq!(again.matches("[porto]").count(), 1, "one section, not two: {again}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn porto_merge_writes_one_section_even_from_a_file_with_two() {
+    // A hand-edited file can carry two `[porto]` headings; the merge must leave
+    // exactly one, or the file names the same rows twice (review at 8e5001f).
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("fg_pacing", "1");
+    let text = "[porto]
+fg_pacing = 1
+[picture]
+language = en
+[porto]
+fg_pacing = 0
+";
+    let out = porto_merge(text, &values);
+    assert_eq!(out.matches("[porto]").count(), 1, "one heading: {out}");
+    assert!(out.contains("language = en"), "the other section survives: {out}");
+    assert!(out.contains("fg_pacing = 1"), "our value, once: {out}");
+}
+
+#[test]
+fn porto_merge_appends_a_section_with_no_blank_line_before_it() {
+    // The append path: a file with no `[porto]` gets one at the end, one blank
+    // line after the last section's content and no stray blank before it. The
+    // guard this used to carry (`ends_with('\n')` before appending) could not
+    // fire, because `lines()` strips terminators and every line is copied with
+    // one -- the assertion below is what it was meant to protect.
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("fg_pacing", "1");
+    let out = porto_merge("[picture]\nlanguage = en\n", &values);
+    assert_eq!(out, "[picture]\nlanguage = en\n[porto]\nfg_pacing = 1\n", "{out}");
+    // Nothing at all: the section is the whole file, with no leading blank.
+    let empty = porto_merge("", &values);
+    assert_eq!(empty, "[porto]\nfg_pacing = 1\n", "{empty}");
+}
+
+#[test]
+fn the_boot_log_names_the_file_as_the_file() {
+    // The bug this pins: `load` passed `None` as the file value, so a row read
+    // out of `settings.ini` was logged as `Default` -- a reader checking a
+    // run's settings was told the row was unset when the file set it.
+    let mut values = std::collections::BTreeMap::new();
+    // `fg_pacing` has no variable in this test's environment, so the file's
+    // value is the one that answers.
+    if std::env::var("LARP_V22_FG_PACING").is_ok() {
+        return; // the environment wins, which is a different arm
+    }
+    values.insert("fg_pacing".to_owned(), "1".to_owned());
+    let rows = porto_run_sources(&values, &[]);
+    let (_, value, source) = rows
+        .into_iter()
+        .find(|(r, _, _)| r.key == "fg_pacing")
+        .expect("the row");
+    assert_eq!(value, "1");
+    assert_eq!(source, porto_menu::Source::File, "a file value is File, not Default");
+}
+
+#[test]
+fn the_boot_log_does_not_call_a_refused_file_value_file() {
+    // `load` puts a `[porto]` value into the environment only when the row
+    // offers it, so `fg_pacing = 2` leaves the switch at its default. The log
+    // must say so: `Default` with the default's value, not `value=2 source=File`.
+    if std::env::var("LARP_V22_FG_PACING").is_ok() {
+        return; // the environment wins, which is a different arm
+    }
+    let row = porto_menu::row_for("fg_pacing").expect("the row");
+    assert!(row.choices.iter().all(|(c, _)| *c != "2"), "2 is not one of the row's choices");
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("fg_pacing".to_owned(), "2".to_owned());
+    let (_, value, source) = porto_run_sources(&values, &[])
+        .into_iter()
+        .find(|(r, _, _)| r.key == "fg_pacing")
+        .expect("the row");
+    assert_eq!(value, row.choices[0].0, "the switch runs at its default");
+    assert_eq!(source, porto_menu::Source::Default, "a value load refused is not File");
 }

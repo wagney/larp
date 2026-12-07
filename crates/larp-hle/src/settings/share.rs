@@ -41,6 +41,8 @@ const HEADER: &str = "larp-settings";
 const SETTINGS_SECTION: &str = "settings";
 const MENU_SECTION: &str = "menu";
 const CONTROLS_SECTION: &str = "controls";
+/// porto: V29 the page's own section, the same one `settings.ini` keeps.
+const PORTO_SECTION: &str = "porto";
 
 /// Keys that are never exported and never imported besides the layer's own
 /// (`LAYER_KEYS`: folders): the memory budgets, which depend on the machine's
@@ -83,6 +85,13 @@ fn not_kept(key: &str) -> bool {
 
 /// What the F10 menu has now, as entries, every excluded key left out.
 pub(super) fn snapshot(s: &State) -> Vec<Entry> {
+    // porto: V29 the `[porto]` rows only when the page exists in this run.
+    snapshot_as(s, porto_menu::on())
+}
+
+/// [`snapshot`] with the Porto page's switch given: `porto_menu::on()` is a
+/// process-wide `OnceLock`, so a test passes the switch instead of setting it.
+fn snapshot_as(s: &State, porto_on: bool) -> Vec<Entry> {
     let mut out = Vec::new();
     for o in &s.opts {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
@@ -117,6 +126,19 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         }
     }
     out.retain(|e| !excluded(&e.key));
+    // porto: V29 the Porto rows, so an export carries them and an import on
+    // another machine restores them. Without this a person moving their
+    // settings loses every row silently -- the export wrote three sections and
+    // `[porto]` was not one of them. With the switch off the menu is upstream's
+    // (ADR 0013), so the export has no `[porto]` section at all.
+    if porto_on {
+        for (i, row) in porto_menu::ROWS.iter().enumerate() {
+            let pick = super::porto_index(s, i).min(row.choices.len().saturating_sub(1));
+            if let Some((value, _)) = row.choices.get(pick) {
+                out.push(entry(PORTO_SECTION, row.key, *value));
+            }
+        }
+    }
     out
 }
 
@@ -128,8 +150,15 @@ pub(super) fn render(entries: &[Entry]) -> String {
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
     );
-    out.push_str(&format!("[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n"));
-    for section in [SETTINGS_SECTION, MENU_SECTION, CONTROLS_SECTION] {
+    out.push_str(&format!(
+        "[{HEADER}]\nformat = {FORMAT}\nversion = {VERSION}\n"
+    ));
+    for section in [
+        SETTINGS_SECTION,
+        MENU_SECTION,
+        CONTROLS_SECTION,
+        PORTO_SECTION,
+    ] {
         let mut any = false;
         for e in entries.iter().filter(|e| e.section == section) {
             if !any {
@@ -198,6 +227,8 @@ pub(super) struct Plan {
     /// A start option of `STARTS` (its index) and the index of its value.
     pub(super) starts: Vec<(usize, usize)>,
     pub(super) controls: ControlsImport,
+    /// porto: V29 a Porto row's key and the value it takes (`[porto]`).
+    pub(super) porto: Vec<(&'static str, &'static str)>,
     /// Keys skipped and why.
     pub(super) skipped: Vec<(String, String)>,
     /// Keys the layer does not know (not a failure: a newer file's, say).
@@ -208,7 +239,12 @@ impl Plan {
     /// How many values the plan sets.
     #[cfg(test)]
     pub(super) fn count(&self) -> usize {
-        self.settings.len() + self.menu.len() + self.starts.len() + self.controls.count()
+        // porto: V29 a Porto row is one value the import applies.
+        self.settings.len()
+            + self.menu.len()
+            + self.starts.len()
+            + self.controls.count()
+            + self.porto.len()
     }
 }
 
@@ -236,6 +272,12 @@ fn last_line_wins(lines: &[Line]) -> Vec<&Line> {
 
 /// Checks every line of an import file against what the menu has.
 pub(super) fn plan(lines: &[Line]) -> Plan {
+    // porto: V29 `[porto]` lines are values only when the page exists.
+    plan_as(lines, porto_menu::on())
+}
+
+/// [`plan`] with the Porto page's switch given (see [`snapshot_as`]).
+fn plan_as(lines: &[Line], porto_on: bool) -> Plan {
     let mut plan = Plan::default();
     for l in last_line_wins(lines) {
         if l.section == HEADER {
@@ -323,6 +365,19 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     },
                 },
             },
+            // porto: V29 with the switch off nothing would write a `[porto]`
+            // value (`save_porto_rows` is gated), so it is not counted as
+            // applied: the line is ignored, as any section larp does not know.
+            PORTO_SECTION if !porto_on => plan.ignored.push(name),
+            // porto: V29 a row of the page, by its `[porto]` key. Only a value
+            // the row offers, the same rule `parse` keeps for the file.
+            PORTO_SECTION => match porto_menu::row_for(l.key.as_str()) {
+                None => plan.ignored.push(name),
+                Some(row) => match row.choices.iter().find(|(c, _)| *c == l.value.as_str()) {
+                    Some((value, _)) => plan.porto.push((row.key, value)),
+                    None => bad(&mut plan),
+                },
+            },
             _ => plan.ignored.push(name),
         }
     }
@@ -379,6 +434,13 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
             restart = true;
         }
         menu::change(s, i, pick);
+        applied += 1;
+    }
+    // porto: V29 the page's rows, written through the same setter the menu
+    // uses, so they reach `settings.ini` on the next save or close and the
+    // page shows them at once.
+    for (key, value) in std::mem::take(&mut plan.porto) {
+        super::set_porto_value(s, key, value);
         applied += 1;
     }
     for set in std::mem::take(&mut plan.menu) {
@@ -767,6 +829,76 @@ mod tests {
         assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
     }
 
+    /// porto: V29 an export carries the Porto rows and an import restores them.
+    /// Without this a person moving their settings to another machine lost
+    /// every row silently: `render` wrote three sections and `[porto]` was not
+    /// one of them, and `plan` had no arm for it either.
+    #[test]
+    fn a_porto_row_survives_an_export_and_an_import() {
+        // A file as this PR writes export it, so the check is on the format the
+        // path produces rather than a hand-written string.
+        let text = format!(
+            "[larp-settings]\nformat = larp-settings\nversion = 1\n\n[porto]\n\
+             {k} = {v}\nzeta_not_a_row = 1\n",
+            k = porto_menu::ROWS[0].key,
+            v = porto_menu::ROWS[0].choices[1].0,
+        );
+        let planned = plan_as(&parse(&text).expect("a file with a [porto] section parses"), true);
+        // The known key is taken, the unknown one is reported rather than
+        // silently dropped -- the same rule the option sections follow.
+        assert_eq!(planned.porto, [(porto_menu::ROWS[0].key, porto_menu::ROWS[0].choices[1].0)]);
+        assert_eq!(planned.ignored, ["porto.zeta_not_a_row".to_owned()], "{:?}", planned.ignored);
+        // A Porto row counts as a value the import applies, so `count` (and a
+        // test that reads it) cannot miss it.
+        assert_eq!(planned.count(), 1, "one Porto value");
+        // A value the row does not offer is a bad value, not an import.
+        let bad = format!("[larp-settings]\nformat = larp-settings\nversion = 1\n\n[porto]\n{} = 9\n", porto_menu::ROWS[0].key);
+        let refused = plan_as(&parse(&bad).expect("parses"), true);
+        assert!(refused.porto.is_empty(), "{:?}", refused.porto);
+        assert_eq!(refused.skipped.len(), 1, "{:?}", refused.skipped);
+    }
+
+    /// porto: V29 with `LARP_V29_PORTO_MENU` off the menu is upstream's (ADR
+    /// 0013): an export has no `[porto]` section, and an imported `[porto]`
+    /// line is ignored, never counted as applied -- nothing would write it,
+    /// because `save_porto_rows` is gated on the same switch.
+    #[test]
+    fn with_the_switch_off_export_and_import_leave_the_porto_rows_alone() {
+        let dir = std::env::temp_dir().join(format!("larp-share-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+            porto: Default::default(),
+        };
+        // A row chosen in memory, as an edit on the page leaves it.
+        let row = &porto_menu::ROWS[0];
+        super::super::set_porto_value(&mut s, row.key, row.choices[1].0);
+        let off = render(&snapshot_as(&s, false));
+        assert!(!off.contains("[porto]"), "an off export has no [porto]: {off}");
+        let on = render(&snapshot_as(&s, true));
+        assert!(on.contains("[porto]"), "an on export keeps it: {on}");
+        // The on export, imported with the switch off: every `[porto]` line is
+        // ignored, none is a value.
+        let planned = plan_as(&parse(&on).expect("our own export parses"), false);
+        assert!(planned.porto.is_empty(), "{:?}", planned.porto);
+        let ignored = planned.ignored.iter().filter(|n| n.starts_with("porto.")).count();
+        assert_eq!(ignored, porto_menu::ROWS.len(), "{:?}", planned.ignored);
+        // Applied, a file with only `[porto]` lines changes nothing and says so.
+        let only = format!("[larp-settings]\nversion = 1\n[porto]\n{} = {}\n", row.key, row.choices[1].0);
+        let outcome = apply(&mut s, plan_as(&parse(&only).expect("parses"), false));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((outcome.applied, outcome.skipped.len(), outcome.ignored), (0, 0, 1));
+    }
+
     #[test]
     fn a_choice_of_every_option_round_trips() {
         // Each option's every value, as the export would write it.
@@ -868,6 +1000,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            porto: Default::default(),
         };
         let gamma = SETTINGS.iter().position(|d| d.key == "gamma").unwrap();
         let choice = SETTINGS[gamma].choices[0].text;

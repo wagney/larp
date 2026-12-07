@@ -59,6 +59,8 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// porto: V29 a row of `porto_menu::ROWS`, by index.
+    Porto(usize),
 }
 
 struct Section {
@@ -186,6 +188,11 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            // porto: V29 the page's rows, when its switch is on.
+                            if let Some(rest) = k.strip_prefix("*porto:") {
+                                let i: usize = rest.parse().ok()?;
+                                return porto_menu::ROWS.get(i).map(|_| Item::Porto(i));
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -215,6 +222,18 @@ fn tabs(s: &State) -> Vec<Tab> {
     }
     for (name, items) in UNTESTED_TABS.iter().zip(untested) {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    }
+    // porto: V29 the Porto tab, added only when its switch is on. The `retain`
+    // below would drop it when empty, but an off switch must not even build it:
+    // the tab's name comes from `LAYOUT`, which is static.
+    if porto_menu::on() {
+        tabs.push(Tab {
+            name: "look.tab.porto",
+            sections: vec![Section {
+                title: "look.section.porto",
+                items: (0..porto_menu::ROWS.len()).map(Item::Porto).collect(),
+            }],
+        });
     }
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -284,6 +303,19 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        // porto: V29 a row writes its value into `[porto]`; the environment, if
+        // set, is what the row refuses an edit for, and `editable` is the check.
+        Item::Porto(i) => {
+            if let Some(row) = porto_menu::ROWS.get(i) {
+                let from_env = std::env::var(row.env).ok();
+                // The menu's own start value is in the environment too, and it
+                // must stay the menu's to change (`porto_menu::Source::Menu`).
+                if porto_menu::editable(row, from_env.as_deref(), &super::porto_from_menu_refs()) {
+                    let (value, _) = row.choices[to.min(row.choices.len() - 1)];
+                    super::set_porto_value(s, row.key, value);
+                }
+            }
+        }
         Item::Restart | Item::Export | Item::Import => {}
     }
 }
@@ -351,6 +383,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            // porto: V29 the rows are choices; `set_to` writes them, and the
+            // arrows reach it through `values_of`.
+            Some(Item::Porto(i)) => {
+                if act & (LEFT | RIGHT) != 0 {
+                    let n = porto_menu::ROWS.get(*i).map_or(1, |r| r.choices.len()).max(1);
+                    let mut to = super::porto_index(s, *i);
+                    to = if act & LEFT != 0 { (to + n - 1) % n } else { (to + 1) % n };
+                    set_to(s, Item::Porto(*i), to);
+                }
+            }
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
@@ -561,6 +603,29 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                // porto: V29 a row, with larp's own vocabulary for the source.
+                Item::Porto(i) => {
+                    let row = &porto_menu::ROWS[i];
+                    let from_env = std::env::var(row.env).ok();
+                    // The menu's own choice first: `effective` prefers the
+                    // environment, which holds a stale copy of a start value.
+                    let fixed = !porto_menu::editable(row, from_env.as_deref(), &super::porto_from_menu_refs());
+                    let words: Vec<String> =
+                        row.choices.iter().map(|(_, k)| t(k).to_owned()).collect();
+                    let at_now = super::porto_index(s, i);
+                    let mut shown = words.get(at_now).cloned().unwrap_or_default();
+                    if fixed {
+                        shown = format!("{} ({})", shown, t("menu.when.env"));
+                    }
+                    Line::Row {
+                        label: t(row.help).to_owned(),
+                        value: shown,
+                        values: words,
+                        control: Control::Choice,
+                        dim: fixed,
+                        pending: false,
+                    }
+                }
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
@@ -698,6 +763,37 @@ fn view(s: &State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        // porto: V29 the row's help and its choices, with the source said.
+        Some(Item::Porto(i)) => {
+            let row = &porto_menu::ROWS[*i];
+            let from_env = std::env::var(row.env).ok();
+            let fixed = !porto_menu::editable(row, from_env.as_deref(), &super::porto_from_menu_refs());
+            let at_now = super::porto_index(s, *i);
+            let mut notes = Vec::new();
+            if fixed {
+                // The variable and the value it fixes the row to, as the
+                // sentence takes both.
+                let value = porto_menu::effective(row, from_env.as_deref(), None, &[]).value.to_owned();
+                notes.push(larp_core::i18n::format(
+                    "porto.about.environment",
+                    &[&row.env, &value],
+                ));
+            }
+            notes.push(match row.when {
+                porto_menu::When::Now => t("porto.about.now").to_owned(),
+                porto_menu::When::NextStart => t("porto.about.next_start").to_owned(),
+            });
+            (
+                t(row.help).to_owned(),
+                t(row.help).to_owned(),
+                row.choices
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (_, key))| (t(key).to_owned(), k == at_now))
+                    .collect(),
+                notes,
+            )
+        }
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),

@@ -21,6 +21,8 @@ tracing.workspace = true
 larp-tracy.workspace = true
 # porto: V16 texture and streaming stats
 porto-v16 = { path = "../porto-v16" }
+# porto: V29 the Porto page of the F10 menu (LARP_V29_PORTO_MENU, off)
+porto-menu = { path = "../porto-menu" }
 # File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
 windows = { workspace = true, features = [
     "Win32_Foundation",

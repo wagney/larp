@@ -5,6 +5,7 @@
 - **Owner:** @LightzzN0C0DE
 - **PR:** #3
 - **Expires:** M26 + 14 days
+- **Menu:** yes (next start)
 
 A size in MiB (1024 is what the AMD box needed): the largest run under 4 GiB up to it is reserved before the host device, and given to a 32-bit `XMemVirtualAlloc` that does not fit, then what is left is held again (`crates/larp-hle/src/modules/low_room.rs`). For hosts that stop at boot with an `int3` at `+0x19f4f58` once AMD's `DxcCache` has grown to about 2 GiB.
 

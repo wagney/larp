@@ -5,6 +5,7 @@
 - **Owner:** @julianu37
 - **PR:** #42
 - **Expires:** the E22 verdict, or 14 days after its A/B
+- **Menu:** no
 
 The three arms of E22's A/B, one step each (`STEP = 1`; MMCSS is not in the tree):
 

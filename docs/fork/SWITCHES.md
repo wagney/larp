@@ -9,6 +9,16 @@ Every behaviour change of ours is behind one of these environment switches, off 
 - The PR that adds a switch adds its file. The PR that turns it on by default updates the file; the PR that removes the switch deletes it.
 - Until the PR has a number, write "(this PR)" and fix it in a later commit of the same PR, or leave it for the next PR that touches the file.
 
+## The `Menu:` line, and which switches are user-facing
+
+V29 puts our user-facing switches in larp's F10 menu, on a **Porto** page. The `Menu:` line is the registry's answer to "does this switch appear there", and the page's table (`crates/porto-menu`) is checked against it.
+
+**A switch is user-facing if it changes what the player sees or feels:** picture, pacing, latency, loading, or a crash or boot fix a player may need. It is **not** user-facing if it only counts, compares or probes, or has no code yet.
+
+- **`yes`, with `now`** only where the crate reads the switch again while the title runs. A switch read once (`OnceLock`) is `next start` unless its own PR adds a setter larp calls when the row changes.
+- **`no`** for every probe, comparator and counter, and for a switch with no code yet.
+- **A switch that merges later** says its own answer in its own PR and adds its file's line; V29 does not guess for it.
+
 ## The file
 
 ```md
@@ -19,6 +29,7 @@ Every behaviour change of ours is behind one of these environment switches, off 
 - **Owner:** @<github-login>
 - **PR:** #<n>
 - **Expires:** M26 + 14 days
+- **Menu:** yes | no — and for `yes`, `next start` or `now`
 
 What it does, where its code is, and how its A/B is taken.
 ```
