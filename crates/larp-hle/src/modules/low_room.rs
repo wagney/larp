@@ -41,7 +41,8 @@ static HELD: Mutex<Option<usize>> = Mutex::new(None);
 /// One recovery at a time: give-up, placing again and holding again.
 static RECOVERY: Mutex<()> = Mutex::new(());
 
-/// The room asked for, in bytes; 0: off.
+/// The room asked for, in bytes; 0: off. Capped at 4096 MiB, the whole
+/// space under 4 GiB, so a larger value cannot overflow the product.
 fn wanted() -> usize {
     static WANTED: OnceLock<usize> = OnceLock::new();
     *WANTED.get_or_init(|| {
@@ -49,8 +50,19 @@ fn wanted() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(0)
+            .min(4096)
             * MIB
     })
+}
+
+/// The 64 KiB-aligned part of a free region at `at`, `size` bytes long and
+/// clamped under 4 GiB: (base, size). Reservations start and end on the
+/// allocation granularity, so this is what [`hold`] can take.
+fn usable(at: usize, size: usize) -> (usize, usize) {
+    const GRAIN: usize = 0x1_0000;
+    let end = at.saturating_add(size).min(LOW_END + 1) & !(GRAIN - 1);
+    let base = at.saturating_add(GRAIN - 1) & !(GRAIN - 1);
+    (base, end.saturating_sub(base))
 }
 
 /// Whether the room is held in this run.
@@ -58,7 +70,8 @@ pub fn on() -> bool {
     wanted() != 0
 }
 
-/// The largest free run under 4 GiB: (base, size).
+/// The largest free run under 4 GiB that a reservation can take, its
+/// 64 KiB-aligned part: (base, size).
 fn largest() -> (usize, usize) {
     let mut at = 0x1_0000usize;
     let mut best = (0, 0);
@@ -78,9 +91,11 @@ fn largest() -> (usize, usize) {
         if n == 0 || info.RegionSize == 0 {
             break;
         }
-        let size = info.RegionSize.min(LOW_END + 1 - at);
-        if info.State == MEM_FREE && size > best.1 {
-            best = (at, size);
+        if info.State == MEM_FREE {
+            let run = usable(at, info.RegionSize);
+            if run.1 > best.1 {
+                best = run;
+            }
         }
         at += info.RegionSize;
     }
@@ -94,7 +109,17 @@ pub fn largest_free() -> usize {
 
 /// Reserves the largest run under 4 GiB, up to `LARP_LOW_ROOM_MB`; does
 /// nothing when it is unset or `0`, or when the room is already held.
+/// Takes the recovery's lock, so it cannot interleave with a [`recover`].
 pub fn hold() {
+    if !on() {
+        return;
+    }
+    let _turn = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+    hold_locked();
+}
+
+/// [`hold`], with the recovery's lock already taken.
+fn hold_locked() {
     let wanted = wanted();
     if wanted == 0 {
         return;
@@ -103,10 +128,8 @@ pub fn hold() {
     if held.is_some() {
         return;
     }
-    let (start, free) = largest();
-    // Reservations start on the 64 KiB allocation granularity.
-    let base = (start + 0xffff) & !0xffff;
-    let size = free.saturating_sub(base - start).min(wanted) & !0xffff;
+    let (base, free) = largest();
+    let size = free.min(wanted) & !0xffff;
     if size == 0 {
         return;
     }
@@ -165,15 +188,19 @@ pub fn recover(
     flags: u64,
     place: &mut dyn FnMut() -> *mut c_void,
 ) -> *mut c_void {
-    // `highest` is inclusive (`u32::MAX`) today; an exclusive 4 GiB bound
-    // is let through too, so a change of convention cannot turn this off.
-    if highest > LOW_END + 1 {
+    // `highest` is inclusive (`address_range` gives `u32::MAX`), as
+    // `MEM_ADDRESS_REQUIREMENTS::HighestEndingAddress` is; `tests/low_room.rs`
+    // goes through `XMemVirtualAlloc`, so a change of that convention fails
+    // there rather than turning this off unseen.
+    if highest > LOW_END {
         return std::ptr::null_mut();
     }
     // SAFETY: no arguments; read before anything below changes it.
     let mut error = unsafe { GetLastError() };
     let mut at = std::ptr::null_mut();
-    if on() {
+    // Only a request that found no room: a bad parameter or the commit
+    // limit is the title's own error, and giving the room up would not help.
+    if on() && no_room(error) {
         let _turn = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
         give_up();
         at = place();
@@ -181,7 +208,7 @@ pub fn recover(
             // SAFETY: no arguments; the second placing's error, before `hold`.
             error = unsafe { GetLastError() };
         }
-        hold();
+        hold_locked();
     }
     if at.is_null() {
         tracing::warn!(
@@ -196,4 +223,34 @@ pub fn recover(
         unsafe { SetLastError(error) };
     }
     at
+}
+
+/// Whether a failed placement found no room (`ERROR_NOT_ENOUGH_MEMORY`, what
+/// `VirtualAlloc2` gives when no run under its bound is large enough).
+fn no_room(error: u32) -> bool {
+    error == windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LOW_END, no_room, usable};
+
+    #[test]
+    fn a_run_counts_only_its_aligned_part() {
+        // 96 KiB starting 4 KiB past a 64 KiB line: one whole 64 KiB block.
+        assert_eq!(usable(0x1_1000, 0x1_8000), (0x2_0000, 0));
+        assert_eq!(usable(0x1_1000, 0x2_8000), (0x2_0000, 0x1_0000));
+        // Already aligned: all of it.
+        assert_eq!(usable(0x10_0000, 0x40_0000), (0x10_0000, 0x40_0000));
+        // A run that crosses 4 GiB counts only up to it.
+        assert_eq!(usable(0xfff0_0000, 0x100_0000), (0xfff0_0000, 0x10_0000));
+        assert_eq!(usable(LOW_END + 1, 0x1000_0000).1, 0);
+    }
+
+    #[test]
+    fn only_no_room_gives_the_room_up() {
+        assert!(no_room(8)); // ERROR_NOT_ENOUGH_MEMORY
+        assert!(!no_room(87)); // ERROR_INVALID_PARAMETER
+        assert!(!no_room(1455)); // ERROR_COMMITMENT_LIMIT
+    }
 }
