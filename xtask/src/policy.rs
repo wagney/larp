@@ -689,7 +689,8 @@ mod tests {
         // commit of our own that the policy refuses.
         repo.git(&["switch", "-q", &ours_branch]);
         repo.git(&["merge", "-q", "--no-ff", "--no-commit", "upstream"]);
-        repo.git(&["rm", "-q", "--", ".github/CODEOWNERS"]);
+        // `-f`: the merge staged the file, and a plain `git rm` refuses a staged change.
+        repo.git(&["rm", "-q", "-f", "--", ".github/CODEOWNERS"]);
         repo.git(&["commit", "-q", "-m", "merge the release"]);
         let merge = repo.git(&["rev-parse", "HEAD"]);
         let binary = repo.commit("tools/a.exe", b"MZ\x90\x00", "ours: a binary");
