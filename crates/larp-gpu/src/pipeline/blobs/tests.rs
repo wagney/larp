@@ -22,8 +22,7 @@ impl Scratch {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
+        let path = std::env::temp_dir() // porto: larp#56, not `<crate>/../../target`, which is absent when CARGO_TARGET_DIR is elsewhere
             .join(format!("larp-pso-test-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -104,16 +103,12 @@ fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
     let bytes = [header(blob).as_slice(), blob].concat();
     let began = Instant::now();
-    loop {
-        if fs::read(&path).is_ok_and(|actual| actual == bytes) {
-            break;
-        }
-        assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "entry did not reach disk: {path:?}"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // porto: larp#56, the writer's own signal: `forget` takes the entry out of `pending` once it is written (or failed), however slow the disk
+    while store.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO) { // porto: larp#56
+        assert!(began.elapsed() < Duration::from_secs(300), "the writer never finished: {path:?}"); // porto: larp#56, a hang guard only, not a latency bound
+        std::thread::sleep(Duration::from_millis(5)); // porto: larp#56
+    } // porto: larp#56
+    assert!(fs::read(&path).is_ok_and(|actual| actual == bytes), "entry did not reach disk: {path:?}"); // porto: larp#56, checked once the writer is done
 }
 
 #[test]

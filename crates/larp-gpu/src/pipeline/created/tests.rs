@@ -15,8 +15,7 @@ impl TestDir {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
+        let path = std::env::temp_dir() // porto: larp#56, not `<crate>/../../target`, which is absent when CARGO_TARGET_DIR is elsewhere
             .join(format!(
                 "shader-catalog-test-{}-{nonce}",
                 std::process::id()

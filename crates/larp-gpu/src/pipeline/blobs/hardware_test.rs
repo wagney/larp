@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -205,8 +204,7 @@ fn native_windows_compute_blob_dispatch() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target")
+    let dir = std::env::temp_dir() // porto: larp#56, not `<crate>/../../target`, which is absent when CARGO_TARGET_DIR is elsewhere
         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
     let store = Store::new(&dir, Scope::NativeWindows(Some(identity)));
     let root = host::root_signature_from_params(
