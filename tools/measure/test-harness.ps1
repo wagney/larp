@@ -792,6 +792,24 @@ try {
     $abText = Get-Content -Raw -LiteralPath $abPath
     Check 'ab-run: rejects exited-early runs via Test-RunResultAccepted and surfaces failed slots' ($abText -match 'Test-RunResultAccepted' -and $abText -match 'exited-early' -and $abText -match 'Rejected / failed slots')
     $abDry = & $pwsh -NoProfile -File $abPath -Config $isolated -CacheDir 'X:\cache' -DataDir 'X:\data\7952987A' -FsrPath 'X:\fsr' -Task 'v16' -Switch 'LARP_V16_OPT=1' -Scene 'street' -DryRun 2>&1 | Out-String
+    # ab-run.ps1 is the normal way an A/B is made, so if the summarizer exits
+    # 3 (not comparable) the operator's exit status must say so too. Checked
+    # as source: the call site captures $LASTEXITCODE and the script ends with
+    # it, since the body of that path cannot run without a real A/B.
+    $abSrc = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'ab-run.ps1')
+    Check 'ab-run: carries the summarizer''s not-comparable exit code to its own exit' (
+        $abSrc -match '\$script:notComparable = \$LASTEXITCODE' -and
+        $abSrc -match 'exit \$script:notComparable'
+    )
+
+    # An A/B with one arm missing has no second arm to compare, so it is not a
+    # verdict either: exit 4, its own code, and the message says which.
+    Check 'ab-run: an incomplete A/B (one arm with no accepted run) exits 4' (
+        $abSrc -match 'Incomplete A/B' -and
+        $abSrc -match '\$script:notComparable = 4' -and
+        $abSrc -match 'incomplete A/B: one arm has no accepted run'
+    )
+
     Check 'ab-run: -DryRun validates interleaved 3x300s ABBA schedule and shows CacheDir/DataDir/FsrPath' ($LASTEXITCODE -eq 0 -and $abDry -match 'Batch task : ab-v16' -and $abDry -match 'CacheDir   : X:\\cache' -and $abDry -match 'FsrPath    : X:\\fsr' -and $abDry -match 'off, on, on, off, off, on' -and $abDry -match '3x300 s') $abDry
     $abBase = & $pwsh -NoProfile -File $abPath -Config $isolated -Task 'm26-balcony' -BaselineOnly -Scene 'balcony' -DryRun 2>&1 | Out-String
     Check 'ab-run: -BaselineOnly -DryRun works for single-arm balcony battery' ($LASTEXITCODE -eq 0 -and $abBase -match 'Scene      : balcony' -and $abBase -match 'off, off, off') $abBase

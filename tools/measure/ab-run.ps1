@@ -297,9 +297,19 @@ if ($BaselineOnly) {
 } else {
     if ($offSpecs.Count -and $onSpecs.Count) {
         $sumOut = Invoke-Summarize (@('--ab', '--markdown') + $sheetArgs + @('--off') + $offSpecs + @('--on') + $onSpecs)
+        # The summarizer exits 3 when the arms are not comparable (MIXED
+        # CONDITIONS, ARMS DIFFER, NOT DECLARED). Dropping it here made an A/B
+        # that cannot be compared read as success to anything looking at the
+        # exit status, which is how the harness's own gates judge a run.
+        if ($LASTEXITCODE -ne 0) { $script:notComparable = $LASTEXITCODE }
         foreach ($l in @($sumOut)) { $reportLines.Add("$l") }
     } else {
         $reportLines.Add("Incomplete A/B: off=$($offSpecs.Count) run(s), on=$($onSpecs.Count) run(s).")
+        # An A/B with one arm missing is not a verdict either: there is no
+        # second arm to compare against. Its own code, so a caller can tell it
+        # from the summarizer's "the arms are not comparable" (3).
+        $script:notComparable = 4
+        $script:incomplete = $true
     }
 }
 
@@ -320,3 +330,17 @@ Write-Host ""
 Write-Host ($reportLines -join "`n")
 Write-Host ""
 Write-Host "REPORT saved to: $reportPath"
+if ($script:notComparable) {
+    # Only 3 means "the arms cannot be compared"; any other code is the
+    # summarizer failing for another reason, and saying "not comparable" for
+    # it would name the wrong problem.
+    $why = if ($script:incomplete) {
+        'incomplete A/B: one arm has no accepted run'
+    } elseif ($script:notComparable -eq 3) {
+        'the arms are not comparable (MIXED CONDITIONS, ARMS DIFFER or NOT DECLARED in the report)'
+    } else {
+        'the summarizer failed; see its message above'
+    }
+    Write-Host "A/B REPORT NOT A VERDICT ($why), exit $script:notComparable"
+    exit $script:notComparable
+}
