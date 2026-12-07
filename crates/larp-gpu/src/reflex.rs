@@ -503,6 +503,7 @@ pub(crate) fn present_end(frame: u64) {
 /// release build too, indented as that line's continuation, where there
 /// were any (none with `LARP_REFLEX_SLEEP=0` or without a game tick).
 pub(crate) fn line() {
+    crate::antilag2::line(); // porto: V28, Anti-Lag 2's window line (LARP_V28_ANTILAG2_FG)
     // Taken while the mode is off too: sleeps from before it went off are
     // not of the time since the last line once it is on again.
     let sleeps = SLEEPS.swap(0, Relaxed);

@@ -151,7 +151,7 @@ pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
     wanted && !fg_enabled
 }
 
-fn wanted() -> bool {
+pub(crate) fn wanted() -> bool { // porto: V28, read by V23 for its exclusion (LARP_V28_ANTILAG2_FG)
     WANTED.load(Relaxed)
 }
 

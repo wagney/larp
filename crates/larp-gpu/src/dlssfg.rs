@@ -1328,6 +1328,7 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
+        crate::antilag2::before_show(); // porto: V28, the pacing thread's last present made first (LARP_V28_ANTILAG2_FG)
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1384,8 +1385,11 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
+            let deferred = crate::antilag2::defer(&self.swap_chain, shown != Shown::Kept); // porto: V28, the pacing thread's present made after the lock, else the picture's type then the present (LARP_V28_ANTILAG2_FG)
+            if deferred { PRESENTED.fetch_add(1, Relaxed); } else { // porto: V28
             self.present();
-            porto_fgpace::presented(shown == Shown::Kept); // porto: V22's pacing (LARP_V22_FG_PACING)
+            } // porto: V28
+            if !deferred { porto_fgpace::presented(shown == Shown::Kept); } // porto: V22's pacing (LARP_V22_FG_PACING); V28's deferred present times it after its Present
             if porto_fgpace::display_paced() { crate::v27_watch::watch_done(&self.fence, self.sent, shown == Shown::Kept, &self.swap_chain); } // porto: V27 display-paced completion (LARP_V27_DISPLAY_PACED)
         }
     }
@@ -2310,6 +2314,7 @@ pub(crate) fn present(
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
+    crate::antilag2::before_show(); // porto: V28, no present of ours in flight while the buffers are made again; under the lock, so none starts after it
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2395,9 +2400,11 @@ fn pacer() {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         porto_fgpace::dropped_take_due(skipped); // porto: V27's probe (LARP_V27_PROBE)
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        crate::antilag2::pacer_shows(true); // porto: V28
                         p.show(host, shown);
+                        crate::antilag2::pacer_shows(false); // porto: V28
                     }
-                    presenting
+                    crate::antilag2::present_deferred(presenting, || held(&PRESENTING)) // porto: V28, the present without the lock (LARP_V28_ANTILAG2_FG)
                 }
             }
         };
