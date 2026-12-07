@@ -117,7 +117,10 @@ impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        // porto: V20 margin switch (LARP_V20_MARGIN_MB), else the fixed margin.
+        let margin = crate::v20margin::margin(self.budget)
+            .unwrap_or_else(|| (self.budget / 16).max(MARGIN_LEAST));
+        self.budget.saturating_sub(margin)
     }
 
     /// The free space the streamed textures' heaps are held at while the
