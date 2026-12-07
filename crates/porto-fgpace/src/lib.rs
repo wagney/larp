@@ -28,6 +28,39 @@
 //! last still wait has larp show the title's own picture at once and let
 //! the generated ones go, as it always did.
 //!
+//! V27 (porto#671), for the title's frames faster than the frame-rate cap
+//! allows with frame generation, behind `LARP_V27_FG_OUTPUT_CAP` (off
+//! unless `1`; the hold's budget with V22's pacing on only):
+//!
+//! - the base cap: with N pictures to each frame and a cap of L frames a
+//!   second (the settings' `frame_rate`), larp's frame clock runs at L/N at
+//!   most ([`base_cap`], [`base_interval`]), so every generated picture has
+//!   its whole slot (at a 60 cap with 2x the title runs at 30, not 35, and
+//!   the pacer presents 60 a second, not 70 that a 60 cap lets through as
+//!   the title's own); only while pictures are made (the last within
+//!   [`GENERATING_FOR`]): menus and loading screens, which make none, run
+//!   at the full frame rate;
+//! - with V22's pacing, V22's hold of the first generated picture (a
+//!   quarter step at most) is taken from the time larp's pacer may move the
+//!   pictures by while the card makes it ([`shift_budget`]): larp keeps
+//!   that move short of the next frame, V22's hold on top did not, so the
+//!   next frame could come while a generated picture still waited and let
+//!   it go. Now every picture of a frame is due before the next one comes
+//!   at the capped rate, and the title's own is never held past its slot.
+//!   (larp's pictures are one set, written again by the next frame: they
+//!   cannot be kept past it.)
+//! - behind `LARP_V27_DISPLAY_PACED` (off unless `1`, active only with both
+//!   `LARP_V22_FG_PACING=1` and `LARP_V27_FG_OUTPUT_CAP=1`): GPU-completion
+//!   display spacing ([`display_paced`]), where the first generated picture is
+//!   presented immediately behind its generation list and `Shown::Kept` is
+//!   paced via a closed-loop offset from graphics-queue fence completions
+//!   ([`done`], [`display_times`]).
+//! - behind `LARP_V27_PROBE` (off unless `1`, either way of the others):
+//!   every five seconds a line of the counts larp's report keeps at debug
+//!   level, at info: generated pictures made, presented and let go (split into
+//!   `catch_up` and `take_due`), the title's own shown late, the title's frames
+//!   and the presents a second.
+//!
 //! Ported from victory-native (moesuito-dev/victory-native, GPL-3.0-or-later),
 //! `crates/victory-gpu/src/host/fgpace.rs`: commit `73e818a4` (FSR frame
 //! generation presented and paced by us), with its follow-ups `b2d8c5aa`
@@ -35,11 +68,23 @@
 //! `bb6460c3` (a generated frame held a quarter of a half at most).
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The switch.
 pub const SWITCH: &str = "LARP_V22_FG_PACING";
+
+/// V27's switch: the base cap, and the hold's budget with V22 (when
+/// [`DISPLAY_PACED_SWITCH`] is off).
+pub const CAP_SWITCH: &str = "LARP_V27_FG_OUTPUT_CAP";
+
+/// V27's GPU-completion display-spacing switch (requires V22 and
+/// [`CAP_SWITCH`]).
+pub const DISPLAY_PACED_SWITCH: &str = "LARP_V27_DISPLAY_PACED";
+
+/// V27's probe: the counts at info level.
+pub const PROBE_SWITCH: &str = "LARP_V27_PROBE";
 
 /// The arrivals kept: nine intervals.
 const ARRIVALS: usize = 10;
@@ -83,6 +128,44 @@ pub fn on() -> bool {
     })
 }
 
+/// V27: whether the base cap and the hold's budget run (read once; the first
+/// call writes it).
+pub fn cap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switched_on(std::env::var(CAP_SWITCH).ok().as_deref());
+        if on {
+            tracing::info!(
+                "frame generation output cap (V27, {CAP_SWITCH}=1): the title's frames at most the \
+                 frame-rate cap over the pictures per frame; with {SWITCH}=1, the pictures of a frame \
+                 all due before the next frame"
+            );
+        }
+        on
+    })
+}
+
+/// V27: whether GPU-completion display spacing is requested (read once).
+pub fn display_paced_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switched_on(std::env::var(DISPLAY_PACED_SWITCH).ok().as_deref());
+        if on {
+            tracing::info!(
+                "frame generation display-paced (V27, {DISPLAY_PACED_SWITCH}=1): active when \
+                 {SWITCH}=1 and {CAP_SWITCH}=1"
+            );
+        }
+        on
+    })
+}
+
+/// V27: whether the probe's line is written (read once).
+pub fn probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switched_on(std::env::var(PROBE_SWITCH).ok().as_deref()))
+}
+
 /// The interval of the title's frames from their `arrivals`: the mean of
 /// the intervals between them, those over twice their median (hitches) left
 /// out, between 5 and 125 ms; none under three intervals.
@@ -107,6 +190,97 @@ pub fn interval(arrivals: &VecDeque<Instant>) -> Option<Duration> {
 /// arrival and never more than a quarter of a step after it.
 pub fn schedule(arrival: Instant, last_rendered: Option<Instant>, step: Duration) -> Instant {
     last_rendered.map_or(arrival, |r| (r + step).min(arrival + step / 4).max(arrival))
+}
+
+/// V27: the interval of larp's frame clock with the title's frames capped
+/// for frame generation: with `each` generated pictures to each frame and a
+/// cap of `rate` frames a second, `(each + 1) / rate` at least; `selected`
+/// (the clock's interval otherwise) where no cap or no generation.
+pub fn base_cap(selected: Duration, rate: u32, each: u32) -> Duration {
+    if rate == 0 || each == 0 {
+        return selected;
+    }
+    selected.max(Duration::from_secs(1) * (each + 1) / rate)
+}
+
+/// The cap and count [`base_interval`] last capped the clock for.
+static BASE_FOR: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn base_key(rate: u32, each: u32) -> u64 {
+    (u64::from(rate) << 32) | u64::from(each)
+}
+
+/// V27: how long after the last generated picture was made the cap still
+/// holds. Frames presented as they are (menus, loading screens: no camera)
+/// make none: past this the clock goes back to the full frame rate. A few
+/// such frames in play (a camera cut) keep it.
+pub const GENERATING_FOR: Duration = Duration::from_millis(500);
+
+/// When the last generated picture was made, in nanoseconds after
+/// [`origin`] plus one (0: never).
+static LAST_MADE: AtomicU64 = AtomicU64::new(0);
+
+fn origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+/// Whether frame generation makes pictures at `now`, the last made at
+/// `last_made`: within [`GENERATING_FOR`].
+pub fn generating(last_made: Option<Instant>, now: Instant) -> bool {
+    last_made.is_some_and(|t| now.saturating_duration_since(t) < GENERATING_FOR)
+}
+
+/// The generated pictures to each frame the cap counts: `each` (frame
+/// generation on in the settings) while pictures are made, else none.
+pub fn capped_each(each: u32, generating: bool) -> u32 {
+    if generating { each } else { 0 }
+}
+
+/// `each` as the cap counts it now ([`capped_each`]).
+fn each_now(each: u32) -> u32 {
+    let made = LAST_MADE.load(Relaxed);
+    let last = (made != 0).then(|| origin() + Duration::from_nanos(made - 1));
+    capped_each(each, generating(last, Instant::now()))
+}
+
+/// V27, larp's frame clock about to run at `selected` with a cap of `rate`
+/// frames a second and `each` generated pictures to each frame (counted
+/// only while pictures are made, [`capped_each`]): on ([`cap_on`]), the
+/// interval it runs at ([`base_cap`]), written when it changes. Off,
+/// `selected`.
+pub fn base_interval(selected: Duration, rate: u32, each: u32) -> Duration {
+    if !cap_on() {
+        return selected;
+    }
+    let each = each_now(each);
+    let capped = base_cap(selected, rate, each);
+    if BASE_FOR.swap(base_key(rate, each), Relaxed) != base_key(rate, each) {
+        if capped > selected {
+            tracing::info!(
+                "frame generation base cap (V27): a cap of {rate} frames a second at {}x: the title's \
+                 frames {:.1} ms apart at least ({:.1} a second), larp's clock {:.1} ms",
+                each + 1,
+                capped.as_secs_f64() * 1000.0,
+                1.0 / capped.as_secs_f64(),
+                selected.as_secs_f64() * 1000.0,
+            );
+        } else {
+            tracing::info!(
+                "frame generation base cap (V27): none (cap {rate} frames a second, {each} generated to \
+                 each frame); larp's clock {:.1} ms",
+                selected.as_secs_f64() * 1000.0,
+            );
+        }
+    }
+    capped
+}
+
+/// V27, at the title's frame wait: whether the clock is to be set again
+/// ([`base_interval`]) because the cap `rate` or the generated pictures to
+/// each frame `each` changed. Off: never.
+pub fn base_moved(rate: u32, each: u32) -> bool {
+    cap_on() && BASE_FOR.load(Relaxed) != base_key(rate, each_now(each))
 }
 
 /// The times of a frame's pictures from its first generated one at `first`:
@@ -170,6 +344,7 @@ fn state() -> MutexGuard<'static, State> {
 /// The title presented a frame `now` (frame generation on). On: the
 /// interval its frames come at, once there are enough of them.
 pub fn arrived(now: Instant) -> Option<Duration> {
+    probe(now, |c| c.frames += 1);
     if !on() {
         return None;
     }
@@ -182,8 +357,8 @@ pub fn arrived(now: Instant) -> Option<Duration> {
 }
 
 /// On: when the first generated picture of the frame that arrived at
-/// `arrival` is shown, the pictures `step` apart ([`schedule`]). Off: none,
-/// larp shows it at once.
+/// `arrival` is shown, the pictures `step` apart ([`schedule`]); its hold
+/// kept for [`shift_budget`]. Off: none, larp shows it at once.
 pub fn first_at(arrival: Instant, step: Duration) -> Option<Instant> {
     if !on() {
         return None;
@@ -193,16 +368,153 @@ pub fn first_at(arrival: Instant, step: Duration) -> Option<Instant> {
     if at > arrival {
         s.held += 1;
     }
+    HOLD_US.store(
+        u64::try_from(at.duration_since(arrival).as_micros()).unwrap_or(u64::MAX),
+        Relaxed,
+    );
     Some(at)
+}
+
+/// V22's hold of the last frame's first generated picture past its arrival
+/// ([`first_at`]), in microseconds.
+static HOLD_US: AtomicU64 = AtomicU64::new(0);
+
+/// V27: what larp's pacer may move a frame's pictures by while the card
+/// makes the first generated one, `most` larp's own (a step less a margin,
+/// which keeps the title's own picture short of the next frame), with V22
+/// holding that picture `hold` past the frame's arrival: `most` less `hold`.
+pub fn budget(most: Duration, hold: Duration) -> Duration {
+    most.saturating_sub(hold)
+}
+
+/// V27 with V22 on: [`budget`] with the last frame's hold. Otherwise
+/// `most`, as larp has it.
+pub fn shift_budget(most: Duration) -> Duration {
+    if on() && cap_on() {
+        budget(most, Duration::from_micros(HOLD_US.load(Relaxed)))
+    } else {
+        most
+    }
+}
+
+/// V27's probe: what it counts in five seconds.
+#[derive(Default)]
+struct Counts {
+    since: Option<Instant>,
+    /// The title's frames (with frame generation on).
+    frames: u64,
+    /// Generated pictures made, presented, let go (a later picture was due
+    /// first, or the title's next frame came); the title's own pictures
+    /// presented, and of them shown late (at its next frame).
+    made: u64,
+    generated: u64,
+    dropped_catch_up: u64,
+    dropped_take_due: u64,
+    rendered: u64,
+    late: u64,
+}
+
+static COUNTS: Mutex<Counts> = Mutex::new(Counts {
+    since: None,
+    frames: 0,
+    made: 0,
+    generated: 0,
+    dropped_catch_up: 0,
+    dropped_take_due: 0,
+    rendered: 0,
+    late: 0,
+});
+
+/// The probe ([`probe_on`]): `count` into its counts, and every five
+/// seconds its line.
+fn probe(now: Instant, count: impl FnOnce(&mut Counts)) {
+    if !probe_on() {
+        return;
+    }
+    let mut guard = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    count(&mut guard);
+    let since = *guard.since.get_or_insert(now);
+    let seconds = now.saturating_duration_since(since).as_secs_f64();
+    if seconds < LINE_EVERY.as_secs_f64() {
+        return;
+    }
+    let snapshot = std::mem::replace(
+        &mut *guard,
+        Counts {
+            since: Some(now),
+            ..Counts::default()
+        },
+    );
+    drop(guard);
+    tracing::info!("{}", probe_line(&snapshot, seconds));
+}
+
+/// The probe's line for `c`, counted in `seconds`.
+fn probe_line(c: &Counts, seconds: f64) -> String {
+    let per = |n: u64| n as f64 / seconds.max(1e-3);
+    let dropped = c.dropped_catch_up + c.dropped_take_due;
+    format!(
+        "frame generation probe (V27): the title's frames {:.1}/s, output {:.1}/s; generated pictures \
+         {} made, {} presented, {} let go ({} catch_up, {} take_due); the title's own {} presented, \
+         {} of them late; base cap {}",
+        per(c.frames),
+        per(c.generated + c.rendered),
+        c.made,
+        c.generated,
+        dropped,
+        c.dropped_catch_up,
+        c.dropped_take_due,
+        c.rendered,
+        c.late,
+        if cap_on() { "on" } else { "off" },
+    )
+}
+
+/// `each` generated pictures made for a frame of the title: for the cap
+/// ([`capped_each`]) and V27's probe.
+pub fn made(each: u32) {
+    let now = Instant::now();
+    if each != 0 && cap_on() {
+        let since = u64::try_from(now.saturating_duration_since(origin()).as_nanos())
+            .unwrap_or(u64::MAX - 1);
+        LAST_MADE.store(since + 1, Relaxed);
+    }
+    probe(now, |c| c.made += u64::from(each));
+}
+
+/// V27's probe: `n` generated pictures let go in `catch_up` (next title frame arrived).
+pub fn dropped_catch_up(n: u64) {
+    if n != 0 {
+        probe(Instant::now(), |c| c.dropped_catch_up += n);
+    }
+}
+
+/// V27's probe: `n` generated pictures let go in `take_due` (a later picture was already due).
+pub fn dropped_take_due(n: u64) {
+    if n != 0 {
+        probe(Instant::now(), |c| c.dropped_take_due += n);
+    }
+}
+
+/// V27's probe: the title's own picture shown late (its next frame came).
+pub fn late() {
+    probe(Instant::now(), |c| c.late += 1);
 }
 
 /// A picture of larp's frame generation was presented now (`rendered`: the
 /// title's own). On: counted, and every five seconds the pacing line.
 pub fn presented(rendered: bool) {
+    let now = Instant::now();
+    probe(now, |c| {
+        if rendered {
+            c.rendered += 1
+        } else {
+            c.generated += 1
+        }
+    });
     if !on() {
         return;
     }
-    let now = Instant::now();
     let mut s = state();
     if rendered {
         s.last_rendered = Some(now);
@@ -269,6 +581,162 @@ pub fn spin_to<G>(guard: G, at: Instant, relock: impl FnOnce() -> G) -> G {
 /// ([`sleep_for`]). Off: `left`, as larp always did.
 pub fn sleep(left: Duration) -> Duration {
     if on() { sleep_for(left) } else { left }
+}
+
+/// V27: whether GPU-completion display spacing runs (V22, V27 cap, and
+/// [`DISPLAY_PACED_SWITCH`] all on).
+///
+/// When active, the first generated picture is presented immediately behind its
+/// generation list (no V22 hold, no anchor wait), and the title's own picture
+/// (`Shown::Kept`) is timed by a closed-loop feedback offset driven by the
+/// graphics-queue fence completions of generated and kept pictures ([`done`]).
+pub fn display_paced() -> bool {
+    on() && cap_on() && display_paced_on()
+}
+
+/// Feedback gain for [`feedback_step`].
+pub const DISPLAY_PACED_GAIN: f64 = 0.3;
+
+/// Margin kept ahead of the next title frame so `catch_up` does not have to
+/// present `Shown::Kept` early.
+pub const DISPLAY_PACED_HEADROOM: Duration = Duration::from_micros(1_500);
+
+/// One closed-loop step of the GPU-completion spacing offset (`adj_ms`):
+/// `e = gap_ms - step_ms`, `adj' = adj - 0.3 * e`, clamped to
+/// `[-0.75 * step_ms, step_ms]`.
+pub fn feedback_step(adj_ms: f64, gap_ms: f64, step_ms: f64) -> f64 {
+    if step_ms <= 0.0 || !gap_ms.is_finite() || gap_ms < 0.0 || !adj_ms.is_finite() {
+        return adj_ms;
+    }
+    let err = gap_ms - step_ms;
+    (adj_ms - DISPLAY_PACED_GAIN * err).clamp(-step_ms * 0.75, step_ms)
+}
+
+/// Presentation time for `Shown::Kept` under [`display_paced`]:
+/// `prev + step + adj_ms`, clamped to `[prev + step / 4, arrival + interval - 1.5 ms]`.
+pub fn kept_time(
+    prev: Instant,
+    arrival: Instant,
+    interval: Duration,
+    step: Duration,
+    adj_ms: f64,
+) -> Instant {
+    let base = prev + step;
+    let raw = if !adj_ms.is_finite() {
+        base
+    } else if adj_ms >= 0.0 {
+        base + Duration::from_secs_f64(adj_ms / 1000.0)
+    } else {
+        base.checked_sub(Duration::from_secs_f64(-adj_ms / 1000.0))
+            .unwrap_or(prev)
+    };
+    let lo = prev + step / 4;
+    let hi = arrival + interval.saturating_sub(DISPLAY_PACED_HEADROOM);
+    if lo > hi { hi } else { raw.clamp(lo, hi) }
+}
+
+struct DisplayPacer {
+    last_gen_done: Option<Instant>,
+    step_ms: f64,
+    adj_ms: f64,
+    gaps: Vec<f64>,
+    since: Option<Instant>,
+}
+
+static DISPLAY_PACER: Mutex<DisplayPacer> = Mutex::new(DisplayPacer {
+    last_gen_done: None,
+    step_ms: 16.667,
+    adj_ms: 0.0,
+    gaps: Vec::new(),
+    since: None,
+});
+
+/// Times for the pictures queued after the first generated picture is shown
+/// immediately at `arrival` under [`display_paced`]: any remaining generated
+/// pictures (`1..each`), then `Shown::Kept` paced by GPU completion feedback.
+///
+/// Always returns `each` entries matching `(1..each).chain([Kept])`. The caller
+/// (`dlssfg.rs`) relies on `catch_up` at the start of the next frame's `present`
+/// to drain any late `Shown::Kept` entry if the title stalls.
+pub fn display_times(arrival: Instant, interval: Duration, each: u32) -> Vec<Instant> {
+    let each = each.max(1);
+    let step = interval / (each + 1);
+    let adj_ms = {
+        let mut d = DISPLAY_PACER.lock().unwrap_or_else(|e| e.into_inner());
+        d.step_ms = step.as_secs_f64() * 1000.0;
+        d.adj_ms
+    };
+    let mut out = Vec::with_capacity(each as usize);
+    for k in 1..each {
+        out.push(arrival + step * k);
+    }
+    let prev = arrival + step * (each - 1);
+    out.push(kept_time(prev, arrival, interval, step, adj_ms));
+    out
+}
+
+/// Pure pairing and filter step for [`done`]: records a generated picture's
+/// completion, or pairs a `Kept` completion with the prior generated one and
+/// updates `adj_ms` when `gap_ms <= 4 * step_ms`. Returns `Some(gap_ms)` when
+/// an accepted sample was paired.
+pub fn done_step(
+    last_gen_done: &mut Option<Instant>,
+    adj_ms: &mut f64,
+    step_ms: f64,
+    kept: bool,
+    at: Instant,
+) -> Option<f64> {
+    if !kept {
+        *last_gen_done = Some(at);
+        return None;
+    }
+    let gen_at = last_gen_done.take()?;
+    let gap_ms = at.saturating_duration_since(gen_at).as_secs_f64() * 1000.0;
+    if step_ms > 0.0 && gap_ms <= step_ms * 4.0 {
+        *adj_ms = feedback_step(*adj_ms, gap_ms, step_ms);
+        Some(gap_ms)
+    } else {
+        None
+    }
+}
+
+/// Records the graphics-queue completion time `at` of a shown picture
+/// (`kept`: `true` for the title's own picture, `false` for a generated one)
+/// and updates the closed-loop display-spacing offset when [`display_paced`]
+/// is on.
+pub fn done(kept: bool, at: Instant) {
+    if !display_paced() {
+        return;
+    }
+    let mut d = DISPLAY_PACER.lock().unwrap_or_else(|e| e.into_inner());
+    let step_ms = d.step_ms;
+    let mut last = d.last_gen_done;
+    let mut adj = d.adj_ms;
+    let paired = done_step(&mut last, &mut adj, step_ms, kept, at);
+    d.last_gen_done = last;
+    d.adj_ms = adj;
+    if !kept {
+        return;
+    }
+    if let Some(gap_ms) = paired {
+        d.gaps.push(gap_ms);
+    }
+    let since = *d.since.get_or_insert(at);
+    if at.saturating_duration_since(since) < LINE_EVERY {
+        return;
+    }
+    d.since = Some(at);
+    let gaps = std::mem::take(&mut d.gaps);
+    let (step_ms, adj_ms) = (d.step_ms, d.adj_ms);
+    drop(d);
+    if !gaps.is_empty() {
+        let (mean, sd, min, max) = spread(&gaps);
+        tracing::info!(
+            "frame generation display-paced (V27): gen->kept GPU gap {mean:.1} ms \
+             (sd {sd:.1}, {min:.1}..{max:.1}, n={}); target {step_ms:.1} ms; adj {adj_ms:+.1} ms",
+            gaps.len(),
+        );
+    }
 }
 
 /// Whether V22 keeps frame generation on larp's own presenting side where
@@ -420,5 +888,307 @@ mod tests {
         assert!((sd - 2f64.sqrt()).abs() < 1e-9);
         assert_eq!((min, max), (30.0, 34.0));
         assert_eq!(spread(&[]), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn v27_the_probe_line_counts() {
+        let c = Counts {
+            since: None,
+            frames: 175,
+            made: 175,
+            generated: 125,
+            dropped_catch_up: 30,
+            dropped_take_due: 20,
+            rendered: 175,
+            late: 3,
+        };
+        let line = probe_line(&c, 5.0);
+        assert!(
+            line.contains("the title's frames 35.0/s, output 60.0/s"),
+            "{line}"
+        );
+        assert!(
+            line.contains("175 made, 125 presented, 50 let go (30 catch_up, 20 take_due);"),
+            "{line}"
+        );
+        assert!(line.contains("175 presented, 3 of them late"), "{line}");
+    }
+
+    #[test]
+    fn v27_the_cap_holds_only_while_pictures_are_made() {
+        let t0 = Instant::now();
+        let sixtieth = Duration::from_secs(1) / 60;
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Never made (frame generation on in the settings, a menu from the
+        // start): no cap, the full 60.
+        assert!(!generating(None, t0));
+        assert_eq!(
+            base_cap(sixtieth, 60, capped_each(1, generating(None, t0))),
+            sixtieth
+        );
+        // In play, a picture made 33 ms ago: capped at 30.
+        let made = Some(at(0));
+        assert_eq!(
+            base_cap(sixtieth, 60, capped_each(1, generating(made, at(33)))),
+            Duration::from_secs(2) / 60
+        );
+        // A camera cut: a few frames without one keep the cap (no flapping).
+        assert!(generating(made, at(200)));
+        assert!(generating(made, at(499)));
+        // A menu or loading screen: half a second without one, back to 60.
+        assert!(!generating(made, at(500)));
+        assert_eq!(
+            base_cap(sixtieth, 60, capped_each(1, generating(made, at(500)))),
+            sixtieth
+        );
+        // Frame generation off in the settings: never capped.
+        assert_eq!(capped_each(0, true), 0);
+        // Back in play: the first picture made caps it again at once.
+        assert!(generating(Some(at(900)), at(900)));
+    }
+
+    #[test]
+    fn v27_the_base_is_capped_at_the_cap_over_the_pictures_per_frame() {
+        let sixtieth = Duration::from_micros(16_667);
+        // A 60 cap at 2x: the title at 30 (its 35 a second, 28.6 ms, made 33.3).
+        let capped = base_cap(sixtieth, 60, 1);
+        assert_eq!(capped, Duration::from_secs(2) / 60);
+        assert!((1.0 / capped.as_secs_f64() - 30.0).abs() < 1e-6);
+        assert!(capped > Duration::from_micros(28_571));
+        // 120 at 2x: 60; 240 at 2x (clock at 240): 120; 60 at 4x: 15.
+        assert_eq!(
+            base_cap(Duration::from_secs(1) / 120, 120, 1),
+            Duration::from_secs(2) / 120
+        );
+        assert_eq!(
+            base_cap(Duration::from_secs(1) / 240, 240, 1),
+            Duration::from_secs(2) / 240
+        );
+        assert_eq!(base_cap(sixtieth, 60, 3), Duration::from_secs(4) / 60);
+        // No cap set, or no generation: the clock as it was.
+        assert_eq!(base_cap(sixtieth, 0, 1), sixtieth);
+        assert_eq!(base_cap(sixtieth, 60, 0), sixtieth);
+        // A clock already slower (a 30 Hz sequence the title asks for) stays.
+        let thirtieth = Duration::from_micros(33_334);
+        assert_eq!(
+            base_cap(Duration::from_millis(50), 60, 1),
+            Duration::from_millis(50)
+        );
+        assert_eq!(base_cap(thirtieth, 60, 1), thirtieth);
+        // At the cap, a generated picture's slot is the 60 cap's whole 16.7 ms.
+        assert_eq!(base_cap(sixtieth, 60, 1) / 2, Duration::from_secs(1) / 60);
+    }
+
+    /// Made, presented and let-go generated pictures of `frames` frames of
+    /// the title `base` apart at 2x, shown by a pacer whose presents a
+    /// limiter (RTSS) keeps `gap` apart at least; as larp's pacer
+    /// (`take_due`, `catch_up`) and V22's [`schedule`].
+    fn simulate(base: Duration, gap: Duration, frames: u32) -> (u32, u32, u32) {
+        let t0 = Instant::now();
+        let step = base / 2;
+        let (mut made, mut presented, mut dropped) = (0, 0, 0);
+        let mut waiting: VecDeque<(Instant, bool)> = VecDeque::new();
+        let mut gate = t0;
+        let mut last_rendered: Option<Instant> = None;
+        let show = |generated: bool,
+                    at: Instant,
+                    gate: &mut Instant,
+                    presented: &mut u32,
+                    last: &mut Option<Instant>| {
+            let t = at.max(*gate);
+            *gate = t + gap;
+            if generated {
+                *presented += 1;
+            } else {
+                *last = Some(t);
+            }
+        };
+        for k in 0..frames {
+            let arrival = t0 + base * k;
+            // The pacer up to the arrival: a generated picture whose next is
+            // due when it could be shown is let go (`take_due`).
+            while let Some(&(at, generated)) = waiting.front() {
+                let t = at.max(gate);
+                if t >= arrival {
+                    break;
+                }
+                waiting.pop_front();
+                if generated && waiting.front().is_some_and(|&(next, _)| next <= t) {
+                    dropped += 1;
+                    continue;
+                }
+                show(generated, t, &mut gate, &mut presented, &mut last_rendered);
+            }
+            // The title's next frame: what waits is let go, the title's own
+            // shown at once (larp's `catch_up`).
+            for (_, generated) in std::mem::take(&mut waiting) {
+                if generated {
+                    dropped += 1;
+                } else {
+                    show(
+                        false,
+                        arrival,
+                        &mut gate,
+                        &mut presented,
+                        &mut last_rendered,
+                    );
+                }
+            }
+            let first = schedule(arrival, last_rendered, step);
+            waiting.push_back((first, true));
+            waiting.push_back((first + step, false));
+            made += 1;
+        }
+        (made, presented, dropped)
+    }
+
+    #[test]
+    fn v27_every_picture_is_due_before_the_next_frame() {
+        // larp's budget at 2x and 4x (`anchor_wait_cap`: a step less 1 ms),
+        // V22's hold up to a quarter step: the title's own picture before
+        // the next frame, whatever the hold and the move.
+        for each in [1u32, 3] {
+            let interval = base_cap(Duration::from_secs(1) / 60, 60, each);
+            let step = interval / (each + 1);
+            let most = step - Duration::from_millis(1).min(step / 4);
+            for hold_us in [0u64, 1_000, 2_000, 4_166] {
+                let hold = Duration::from_micros(hold_us).min(step / 4);
+                let own = hold + budget(most, hold) + step * each;
+                assert!(
+                    own < interval,
+                    "{each}x hold {hold:?}: {own:?} of {interval:?}"
+                );
+                // V22 without V27: the hold on top could reach past it.
+                if hold_us == 4_166 {
+                    assert!(hold + most + step * each > interval);
+                }
+            }
+        }
+        assert_eq!(
+            budget(Duration::from_millis(3), Duration::from_millis(4)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn v27_bookkeeping_made_presented_dropped() {
+        let sixty = Duration::from_secs(1) / 60;
+        // The bug: the title at 35 into a 60 output: generated pictures let go.
+        let (made, presented, dropped) = simulate(Duration::from_secs(1) / 35, sixty, 350);
+        assert_eq!(made, 350);
+        assert!(dropped > made / 10, "{dropped} of {made} let go");
+        assert!(presented + dropped <= made);
+        // Capped at 60 / 2 = 30: every one presented (the last may still wait).
+        let base = base_cap(sixty, 60, 1);
+        let (made, presented, dropped) = simulate(base, sixty, 300);
+        assert_eq!((made, dropped), (300, 0));
+        assert!(presented >= made - 1, "{presented} of {made} presented");
+    }
+
+    #[test]
+    fn v27_display_paced_feedback_widens_paired_presents_and_converges() {
+        let step_ms = 16.667;
+        // Paired presents on 120 Hz: gen->kept gap is 8.3 ms (too short -> e = -8.367 ms).
+        // Feedback must push Kept later (positive adj).
+        let adj1 = feedback_step(0.0, 8.3, step_ms);
+        assert!(adj1 > 2.4 && adj1 < 2.6, "expected ~+2.51 ms, got {adj1}");
+
+        // Too-wide gap (25 ms -> e = +8.333 ms): feedback pulls Kept earlier (negative adj).
+        let adj_neg = feedback_step(0.0, 25.0, step_ms);
+        assert!(
+            adj_neg < -2.4 && adj_neg > -2.6,
+            "expected ~-2.50 ms, got {adj_neg}"
+        );
+
+        // Closed-loop convergence against a fixed 8.3 ms GPU queue skew.
+        let mut adj = 0.0;
+        let skew = -8.367; // GPU finishes Kept 8.367 ms too early when adj = 0.
+        for _ in 0..30 {
+            let gap = (step_ms + skew + adj).max(0.0);
+            adj = feedback_step(adj, gap, step_ms);
+        }
+        assert!(
+            (adj - 8.367).abs() < 0.05,
+            "expected convergence to +8.367 ms, got {adj}"
+        );
+    }
+
+    #[test]
+    fn v27_display_paced_kept_time_respects_lower_and_upper_clamps() {
+        let t0 = Instant::now();
+        let interval = Duration::from_micros(33_334);
+        let step = interval / 2; // 16.667 ms
+        let lo = t0 + step / 4;
+        let hi = t0 + interval - DISPLAY_PACED_HEADROOM;
+
+        // Huge negative offset clamps at first + step/4.
+        assert_eq!(kept_time(t0, t0, interval, step, -50.0), lo);
+        // Huge positive offset clamps at arrival + interval - 1.5 ms (never past next frame).
+        assert_eq!(kept_time(t0, t0, interval, step, 50.0), hi);
+        // Moderate positive offset (+4 ms) lands cleanly inside bounds.
+        let mid = kept_time(t0, t0, interval, step, 4.0);
+        assert!(mid > t0 + step && mid < hi);
+    }
+
+    #[test]
+    fn v27_display_times_count_and_non_decreasing() {
+        let t0 = Instant::now();
+        for interval in [Duration::from_micros(33_334), Duration::from_millis(5)] {
+            for each in [1u32, 2, 3] {
+                let times = display_times(t0, interval, each);
+                assert_eq!(
+                    times.len(),
+                    each as usize,
+                    "expected {each} times for interval {interval:?}"
+                );
+                for pair in times.windows(2) {
+                    assert!(
+                        pair[0] <= pair[1],
+                        "times must be non-decreasing for each={each}, interval={interval:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v27_done_step_pairing_and_outlier_filter() {
+        let t0 = Instant::now();
+        let step_ms = 16.667;
+        let mut last = None;
+        let mut adj = 0.0;
+
+        // Kept with no prior generated sample is ignored; adj stays unchanged.
+        assert_eq!(done_step(&mut last, &mut adj, step_ms, true, t0), None);
+        assert_eq!(adj, 0.0);
+
+        // Generated then Kept within 4 * step_ms updates adj and consumes last_gen_done.
+        assert_eq!(done_step(&mut last, &mut adj, step_ms, false, t0), None);
+        let gap = done_step(
+            &mut last,
+            &mut adj,
+            step_ms,
+            true,
+            t0 + Duration::from_micros(8_300),
+        );
+        assert!(gap.is_some());
+        assert!(adj > 2.4 && adj < 2.6, "expected ~+2.51 ms, got {adj}");
+        assert!(last.is_none());
+
+        // Gap over 4 * step_ms (> 66.7 ms) is rejected; adj stays unchanged.
+        let before = adj;
+        assert_eq!(done_step(&mut last, &mut adj, step_ms, false, t0), None);
+        assert_eq!(
+            done_step(
+                &mut last,
+                &mut adj,
+                step_ms,
+                true,
+                t0 + Duration::from_millis(100),
+            ),
+            None
+        );
+        assert_eq!(adj, before);
+        assert!(last.is_none());
     }
 }

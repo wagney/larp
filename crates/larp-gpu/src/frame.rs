@@ -102,6 +102,7 @@ fn selected_interval(interval: Duration) -> Duration {
 
 /// The clock runs at `interval` from now, after the last tick handed out.
 fn start_clock(interval: Duration) {
+    let interval = porto_fgpace::base_interval(interval, SETTING_RATE.load(Ordering::Relaxed), crate::dlssfg::generated_each()); // porto: V27's base cap (LARP_V27_FG_OUTPUT_CAP)
     let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
     *clock() = Some(Clock { start: Instant::now(), interval, first });
 }
@@ -125,6 +126,13 @@ pub fn setting_rate(rate: u32) {
         start_clock(selected);
     }
 }
+
+// porto: V27 (LARP_V27_FG_OUTPUT_CAP): the clock set again from the interval the title asked for,
+// capped for frame generation in `start_clock` (none before the title asked for one).
+fn v27_reselect() { // porto:
+    let requested = REQUESTED_US.load(Ordering::Relaxed); // porto:
+    if requested != 0 { start_clock(selected_interval(Duration::from_micros(requested))); } // porto:
+} // porto:
 
 /// The clock's interval now (a sixtieth before the title set one).
 fn clock_interval() -> Duration {
@@ -189,6 +197,7 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    if kind == ORIGIN && porto_fgpace::base_moved(SETTING_RATE.load(Ordering::Relaxed), crate::dlssfg::generated_each()) { v27_reselect(); } // porto: V27, frame generation or the cap changed (LARP_V27_FG_OUTPUT_CAP)
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);

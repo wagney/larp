@@ -1386,6 +1386,7 @@ impl Presenting {
         if ran {
             self.present();
             porto_fgpace::presented(shown == Shown::Kept); // porto: V22's pacing (LARP_V22_FG_PACING)
+            if porto_fgpace::display_paced() { crate::v27_watch::watch_done(&self.fence, self.sent, shown == Shown::Kept); } // porto: V27 display-paced completion (LARP_V27_DISPLAY_PACED)
         }
     }
 
@@ -1405,9 +1406,11 @@ impl Presenting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
+                    porto_fgpace::dropped_catch_up(1); // porto: V27's probe (LARP_V27_PROBE)
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
+                    porto_fgpace::late(); // porto: V27's probe (LARP_V27_PROBE)
                     self.show(host, Shown::Kept);
                 }
             }
@@ -2268,6 +2271,17 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    porto_fgpace::made(each); // porto: V27's probe (LARP_V27_PROBE)
+    // porto: V27 display-paced (V22 + V27): present the first generated picture immediately behind generation (no hold, no anchor wait) and time Kept by GPU completion.
+    if porto_fgpace::display_paced() { // porto:
+        p.show(host, Shown::Generated(0)); // porto:
+        p.anchor = None; // porto:
+        let shown = (1..each as usize).map(Shown::Generated).chain([Shown::Kept]); // porto:
+        p.waiting.extend(porto_fgpace::display_times(now, p.interval, each).into_iter().zip(shown)); // porto:
+        drop(presenting); // porto:
+        WAITING.notify_one(); // porto:
+        return true; // porto:
+    } // porto:
     // porto: V22 (LARP_V22_FG_PACING): the first generated frame waits too, shown by the pacer at its time.
     if let Some(first) = porto_fgpace::first_at(now, p.interval / (each + 1)) { // porto:
         p.anchor = pace_from_made().then_some((p.sent, first)); // porto:
@@ -2351,6 +2365,7 @@ fn pacer() {
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
+            let most = porto_fgpace::shift_budget(most); // porto: V27, less V22's hold (LARP_V27_FG_OUTPUT_CAP)
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
@@ -2378,6 +2393,7 @@ fn pacer() {
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                        porto_fgpace::dropped_take_due(skipped); // porto: V27's probe (LARP_V27_PROBE)
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }
