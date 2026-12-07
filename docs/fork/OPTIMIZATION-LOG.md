@@ -18,7 +18,7 @@ Every measured baseline, diagnostic ranking, and A/B result on Porto's private l
 |---|---|---|---|---|---|---|---:|---|---|---:|---|---|
 | _pending_ | M26 | _(main baseline)_ | A | _pending_ | `street` | _0/3_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | Initial 3x300 s fork `main` baseline (run on machine A) |
 | _pending_ | M26 | _(main baseline)_ | A | _pending_ | `balcony` | _0/3_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | Initial 3x300 s fork `main` baseline (run on machine A) |
-| _pending_ | M25 | `LARP_M25_*` | A | _pending_ | `street`, `balcony` | - | - | - | - | - | - | Per-shader / per-pipeline GPU timing & RT cost rankings |
+| 2026-12-07 | M25 | `LARP_M25_SPANS=1` (+ `LARP_M25_RT_OFF=1`) | A | `1441893` | `street`, `balcony` | 3+1 / 3+1 per scene | - | - | street 7, 7, 5 (RT off 5); balcony 7, 4, 5 (RT off 7) | - | - | Diagnostic ranking recorded: card ms per phase and pipeline, CPU ms per phase, RT ≈ 2.5 ms/frame of card time on both scenes ([porto#607](https://github.com/moesuito-dev/porto/issues/607)) |
 
 ---
 
@@ -52,3 +52,28 @@ Copy the section below for each new baseline or interleaved A/B entry (newest en
 
 **Verdict:** `<accepted gain | noise (< 5%) | regression | baseline recorded>`.
 ```
+
+## 2026-12-07 — M25: card time per pipeline, CPU time per phase, RT's cost
+
+- **Task / PR:** `moesuito-dev/porto#607`, `moesuito-dev/larp#6` (the switches); the porto PR that closes M25 carries the same numbers.
+- **Machine:** `A` (orchestrator's runner)
+- **Build:** `main@1441893` (`release`), `series-x`, 4K / scale 0.5, hardware RT on, frame generation off, frame limit 60
+- **Switch:** `LARP_M25_SPANS=1`, 3 runs per scene; `LARP_M25_SPANS=1` + `LARP_M25_RT_OFF=1`, 1 run per scene (measuring only, the image is wrong by design). A diagnostic ranking, not an A/B: no arm decides a gain.
+- **Scene:** `street`, `balcony`, 300 s each.
+- **Warm check:** warm per the orchestrator's report on porto#607; no crash, images right on the spans runs.
+- **Method:** per run, the mean of the 5 s windows in the measured 300 s; across 3 runs, the median and the spread (max − min) / median. The spans CSVs name pipelines by shader hash and stay in porto-re (release `m25-machine-a-2026-12-07`).
+
+| Metric | street | balcony |
+|---|---:|---:|
+| Card time, sum of card rows (ms/frame, median, spread) | 28.50 (0.8 %) | 34.58 (3.1 %) |
+| Card time with RT's dispatches dropped (ms/frame) | 26.44 | 32.85 |
+| RT's structure builds, own row (ms/frame; they run in both arms) | 0.44 | 0.77 |
+| RT's card cost, passes + builds (ms/frame) | ≈ 2.5 | ≈ 2.5 |
+| Heaviest card phase | lighting 10.05 | lighting 10.88 |
+| Second card phase | post effects 6.33 | post effects 6.78 |
+| Heaviest single pipeline (one post-effects draw, 1 call/frame) | 3.24 | 3.20 |
+| Top-15 pipelines within 5 % across runs | 13/15 | 6/15 |
+| CPU time on the recording threads (thread-ms/frame) | 141 | 179 |
+| CPU time with RT's dispatches dropped | 137 (−3 %) | 184 (+3 %, noise) |
+
+**Verdict:** `baseline recorded`. The street's per-pipeline ranking is stable; the balcony's is stable only for the passes that run once per frame (the view-dependent ones vary 20–60 % between runs). V18 orders its work by the card ranking, V21e its pass plan by the CPU per phase.
