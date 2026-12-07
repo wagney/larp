@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'WarmSettings.ps1')
 . (Join-Path $PSScriptRoot 'WindowSwitch.ps1')
 . (Join-Path $PSScriptRoot 'FocusGuard.ps1')
+. (Join-Path $PSScriptRoot 'PresentMon.ps1')
 
 
 # Reads a file or returns '' -- a test whose precondition failed should report a
@@ -766,7 +767,35 @@ try {
     $csOut = & $pwsh -NoProfile -File (Join-Path $PSScriptRoot 'contact-sheet.ps1') -Prefix $shotPrefix -Out $sheetFile -Count 6 -Cols 3 -TileWidth 320 2>&1 | Out-String
     Check 'contact-sheet: generates non-empty JPEG from periodic PNGs' ($LASTEXITCODE -eq 0 -and (Test-Path $sheetFile) -and (Get-Item $sheetFile).Length -gt 1000 -and $csOut -match '6 of 6 captures') $csOut
 
-    # --- 10. auto-run.ps1, ab-run.ps1, smoke-pr.ps1 pre-flight & -DryRun tests --------------------------------
+    # --- 10. PresentMon QPC -> UTC annotation ---------------------------------------------------------------
+    $pmUtcCsv = Join-Path $tmp 'presentmon-qpc.csv'
+    Set-Content -LiteralPath $pmUtcCsv -Encoding utf8 -Value @(
+        'CPUStartQPC,MsBetweenPresents,MsUntilDisplayed',
+        '900000,40.0,10.0',
+        '1000000,41.0,10.0',
+        '1150000,42.0,10.0',
+        '1300000,43.0,10.0'
+    )
+    $pmUtcProblem = Add-PresentMonUtcColumn $pmUtcCsv 1000000 1300000 ([datetime]::new(2026, 12, 6, 10, 0, 0, [DateTimeKind]::Utc)) ([datetime]::new(2026, 12, 6, 10, 5, 0, [DateTimeKind]::Utc))
+    $pmUtcRows = @(Import-Csv -LiteralPath $pmUtcCsv)
+    Check 'PresentMon UTC annotation: derives wall-clock times from paired UTC/QPC endpoints' (
+        -not $pmUtcProblem -and $pmUtcRows.Count -eq 4 -and
+        $pmUtcRows[0].CPUStartDateTime.StartsWith('2026-12-06T09:58:20') -and
+        $pmUtcRows[1].CPUStartDateTime.StartsWith('2026-12-06T10:00:00') -and
+        $pmUtcRows[2].CPUStartDateTime.StartsWith('2026-12-06T10:02:30') -and
+        $pmUtcRows[3].CPUStartDateTime.StartsWith('2026-12-06T10:05:00')
+    ) (($pmUtcRows | Select-Object -First 4 | ConvertTo-Json -Compress) + " problem=$pmUtcProblem")
+    Check 'PresentMon UTC annotation: InMeasurement is the exact QPC-endpoint cut' (
+        $pmUtcRows[0].InMeasurement -eq '0' -and
+        $pmUtcRows[1].InMeasurement -eq '1' -and
+        $pmUtcRows[2].InMeasurement -eq '1' -and
+        $pmUtcRows[3].InMeasurement -eq '1'
+    ) (($pmUtcRows | Select-Object -First 4 | ConvertTo-Json -Compress) + " problem=$pmUtcProblem")
+    Check 'auto-run.ps1: passes the measurement UTC/QPC endpoints to Complete-PresentMonCapture' (
+        $arText -match 'Complete-PresentMonCapture \$pmExe \$pmCapture \$pmTmp \$log -QpcFrom \$q0 -QpcTo \$q1 -UtcFrom \$m0 -UtcTo \$m1'
+    )
+
+    # --- 11. auto-run.ps1, ab-run.ps1, smoke-pr.ps1 pre-flight & -DryRun tests --------------------------------
     $isoLogs = Join-Path $tmp 'isolated-logs'
     New-Item -ItemType Directory -Force -Path $isoLogs | Out-Null
     $isolated = Join-Path $tmp 'isolated.psd1'

@@ -374,6 +374,12 @@ def _read_presentmon_csv(
         fields = set(reader.fieldnames or [])
         if "MsBetweenPresents" not in fields:
             return [], []
+        # When the capture carries InMeasurement (written by the harness from the
+        # exact QPC endpoints), it is the authoritative cut: the clock columns
+        # truncate to whole seconds, so a clock compare alone keeps up to ~2 s of
+        # frames the measurement never ran, and the load ledger filters on the
+        # exact endpoints already.
+        exact_cut = "InMeasurement" in fields
         for idx, row in enumerate(reader, start=1):
             raw_ms = (row.get("MsBetweenPresents") or "").strip()
             if not raw_ms or raw_ms == "NA":
@@ -382,12 +388,29 @@ def _read_presentmon_csv(
                 val = float(raw_ms)
             except ValueError:
                 continue
-            ts_raw = (row.get("TimeInSeconds") or row.get("CPUStartTime") or row.get("DateTime") or "").strip()
-            # Filter by clock time only when an explicit HH:MM:SS column is present.
-            m = re.search(r"(\d\d:\d\d:\d\d(?:\.\d+)?)", ts_raw)
-            if m and w_from is not None and w_to is not None and ":" in ts_raw:
-                if not in_window(m.group(1), w_from, w_to):
+            if exact_cut and (row.get("InMeasurement") or "").strip() != "1":
+                continue
+            # Prefer a column that carries a clock time. Real harness captures use
+            # --qpc_time (CPUStartQPC) for the ledger, and auto-run adds CPUStartDateTime
+            # from its paired UTC/QPC measurement endpoints. TimeInSeconds is relative to
+            # the capture start, so a numeric value there must not hide that clock column.
+            ts_raw = ""
+            m = None
+            for column in ("CPUStartDateTime", "DateTime", "CPUStartTime", "TimeInSeconds"):
+                candidate = (row.get(column) or "").strip()
+                if not candidate:
                     continue
+                if not ts_raw:
+                    ts_raw = candidate
+                m = re.search(r"(\d\d:\d\d:\d\d(?:\.\d+)?)", candidate)
+                if m:
+                    ts_raw = candidate
+                    break
+            # Filter by clock time only when an explicit HH:MM:SS column is present.
+            # in_window already handles a missing endpoint; requiring both endpoints here
+            # served no purpose.
+            if m and not in_window(m.group(1), w_from, w_to):
+                continue
             ms_list.append(val)
             if val > 100.0:
                 stamp = ts_raw if ts_raw else f"frame#{idx}"

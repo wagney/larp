@@ -972,7 +972,7 @@ try {
         Remove-Item -LiteralPath $memTmp, $memStop, $memReady -Force -ErrorAction SilentlyContinue
     }
 
-    $pmProblem = Complete-PresentMonCapture $pmExe $pmCapture $pmTmp $log
+    $pmProblem = Complete-PresentMonCapture $pmExe $pmCapture $pmTmp $log -QpcFrom $q0 -QpcTo $q1 -UtcFrom $m0 -UtcTo $m1
     if ($pmProblem) { Write-Host "WARNING: $pmProblem"; $warnings.Add($pmProblem) }
 
     if ($launched) {

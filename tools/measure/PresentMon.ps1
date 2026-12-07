@@ -50,10 +50,46 @@ function Get-PresentMonCaptureProblem([string]$Path) {
     $null
 }
 
-function Complete-PresentMonCapture([string]$Exe, $Capture, [string]$Tmp, [string]$Log) {
+# Adds a UTC wall-clock column beside CPUStartQPC. The harness takes the QPC and UTC
+# endpoints of the measurement together, so the conversion needs no clock-rate guess and
+# does not change PresentMon's raw QPC column (the load ledger consumes that one).
+function Add-PresentMonUtcColumn([string]$Path, [long]$QpcFrom, [long]$QpcTo, [datetime]$UtcFrom, [datetime]$UtcTo) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $rows = @(Import-Csv -LiteralPath $Path)
+    if (-not $rows.Count -or -not $rows[0].PSObject.Properties['CPUStartQPC']) { return $null }
+    $UtcFrom = $UtcFrom.ToUniversalTime(); $UtcTo = $UtcTo.ToUniversalTime()
+    $qSpan = $QpcTo - $QpcFrom
+    $utcSpan = ($UtcTo - $UtcFrom).Ticks
+    if ($qSpan -le 0 -or $utcSpan -lt 0) { return 'the measurement endpoints are not ordered' }
+    foreach ($row in $rows) {
+        $q = 0L
+        $stamp = ''
+        $inMeasurement = '0'
+        if ([long]::TryParse($row.CPUStartQPC, [ref]$q)) {
+            $ticks = $UtcFrom.Ticks + [long][Math]::Round($utcSpan * (($q - $QpcFrom) / [double]$qSpan))
+            $stamp = [datetime]::new($ticks, [DateTimeKind]::Utc).ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ', [cultureinfo]::InvariantCulture)
+            if ($q -ge $QpcFrom -and $q -le $QpcTo) { $inMeasurement = '1' }
+        }
+        $row | Add-Member -NotePropertyName CPUStartDateTime -NotePropertyValue $stamp -Force
+        # The exact cut, by the same endpoints the load ledger filters on: the clock
+        # column truncates to whole seconds downstream, so a summarizer comparing
+        # stamps alone keeps up to ~2 s of frames the measurement never ran.
+        $row | Add-Member -NotePropertyName InMeasurement -NotePropertyValue $inMeasurement -Force
+    }
+    $out = "$Path.utc.tmp"
+    $rows | Export-Csv -LiteralPath $out -Encoding utf8
+    Move-Item -LiteralPath $out -Destination $Path -Force
+    $null
+}
+
+function Complete-PresentMonCapture([string]$Exe, $Capture, [string]$Tmp, [string]$Log, [long]$QpcFrom = 0, [long]$QpcTo = 0, $UtcFrom = $null, $UtcTo = $null) {
     if (-not $Capture) { return $null }
     Stop-PresentMonCapture $Exe $Capture
     $problem = Get-PresentMonCaptureProblem $Tmp
+    if ($QpcFrom -and $QpcTo -and $UtcFrom -and $UtcTo) {
+        $timeProblem = Add-PresentMonUtcColumn $Tmp $QpcFrom $QpcTo ([datetime]$UtcFrom) ([datetime]$UtcTo)
+        if ($timeProblem) { $problem = (@($problem, $timeProblem) | Where-Object { $_ }) -join '; ' }
+    }
     if ($Log -and (Test-Path -LiteralPath $Tmp)) { Move-Item -LiteralPath $Tmp -Destination (Get-PresentMonPath $Log) -Force }
     if ($problem) { "PresentMon $problem" } else { $null }
 }

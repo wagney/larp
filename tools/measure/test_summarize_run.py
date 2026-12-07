@@ -320,6 +320,60 @@ class TestSummarizeRun(unittest.TestCase):
         self.assertAlmostEqual(r.ws_gb_med, 10.0, places=2)
         self.assertAlmostEqual(r.local_vram_mb_med, 6400.0, places=1)
 
+    def test_presentmon_qpc_capture_uses_annotated_utc_for_the_window(self) -> None:
+        # The real capture uses --qpc_time: CPUStartQPC replaces CPUStartTime, while
+        # TimeInSeconds is relative and carries no wall clock. auto-run annotates
+        # CPUStartDateTime from its paired UTC/QPC measurement endpoints; the numeric
+        # TimeInSeconds must not hide that clock, and settle frames outside the window
+        # must not enter the exact frame-time distribution.
+        log = self._write_run("pm_qpc", fps=24.0, write_pm_csv=False)
+        pm = log.with_suffix(".presentmon.csv")
+        pm.write_text(
+            "TimeInSeconds,CPUStartQPC,CPUStartDateTime,MsBetweenPresents\n"
+            "0.100,900000,2026-12-06T10:00:55.0000000Z,130.0\n"
+            "5.100,1000000,2026-12-06T10:01:05.0000000Z,42.0\n"
+            "9.100,1150000,2026-12-06T10:01:16.0000000Z,135.0\n",
+            encoding="utf-8",
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertEqual(r.ft_source, "presentmon")
+        self.assertEqual(r.ft_frames, 1)
+        self.assertAlmostEqual(r.ft50, 42.0, places=1)
+        self.assertEqual(r.over_100_count, 0)
+
+    def test_presentmon_in_measurement_cuts_to_the_exact_endpoints(self) -> None:
+        # The clock columns truncate to whole seconds, so a clock compare alone
+        # keeps up to ~2 s of frames the measurement never ran. When the harness
+        # writes InMeasurement from the exact QPC endpoints, it is the cut: a
+        # spike half a second before the measurement start, inside its whole
+        # second, must not be counted.
+        log = self._write_run("pm_exact", fps=24.0, write_pm_csv=False)
+        pm = log.with_suffix(".presentmon.csv")
+        pm.write_text(
+            "TimeInSeconds,CPUStartQPC,CPUStartDateTime,InMeasurement,MsBetweenPresents\n"
+            "4.400,994000,2026-12-06T10:00:59.5000000Z,0,140.0\n"
+            "4.900,999000,2026-12-06T10:01:00.0000000Z,1,42.0\n"
+            "9.400,1140000,2026-12-06T10:01:15.5000000Z,0,150.0\n",
+            encoding="utf-8",
+        )
+        r = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertEqual(r.ft_source, "presentmon")
+        self.assertEqual(r.ft_frames, 1)
+        self.assertAlmostEqual(r.ft50, 42.0, places=1)
+        self.assertEqual(r.over_100_count, 0)
+        # Without the column the same rows fall back to the whole-second clock
+        # compare: the first frame shares t_from's second and stays in.
+        pm.write_text(
+            "TimeInSeconds,CPUStartQPC,CPUStartDateTime,MsBetweenPresents\n"
+            "4.400,994000,2026-12-06T10:00:59.5000000Z,140.0\n"
+            "4.900,999000,2026-12-06T10:01:00.0000000Z,42.0\n"
+            "9.400,1140000,2026-12-06T10:01:15.5000000Z,150.0\n",
+            encoding="utf-8",
+        )
+        r2 = sr.analyze_log(str(log), t_from="10:01:00", t_to="10:01:15")
+        self.assertEqual(r2.ft_frames, 2)
+        self.assertEqual(r2.over_100_count, 1)
+
     def test_shader_misses_real_colon_format_and_unknown_when_absent(self) -> None:
         # Plain release log (no DEBUG shaders: line): shader_misses must be None (JSON null), never 0
         log_rel = self._write_run("rel_no_misses", fps=25.0)
