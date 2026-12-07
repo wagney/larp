@@ -1582,6 +1582,12 @@ struct Stored {
     /// kept, at `since` in [`Store::kept`], of `bytes`.
     users: u32,
     since: u64,
+    /// The frame this texture was kept at (`crate::frame::current` when its
+    /// last user let go). V20's age floor is measured in **frames**, not in
+    /// `since` ticks: a tick is one kept-list change, and a streaming-heavy
+    /// frame can run 60 of them, so a tick-based floor would not protect a
+    /// texture kept in the frame the trim runs in.
+    kept_frame: u64, // porto: V20 kept-list age floor (MIN_AGE_FRAMES is frames, a tick is not one)
     bytes: u64,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
@@ -1652,7 +1658,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, kept_frame: 0, bytes: 0, hashes });
         true
     }
 
@@ -1671,6 +1677,11 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        // porto: V20, with the tick -- and only when the switch is on, so a
+        // switch-off run pays no `frame::current()` per kept texture.
+        if crate::v20mips::on() {
+            s.kept_frame = crate::frame::current();
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1710,8 +1721,29 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        // porto: V20 the `LARP_V20_MIPS_BC` preference, resolved once per trim.
+        // `pick_tick` restarts from the front of `kept` on every drop, so a
+        // trim with no aged block-compressed texture left cost k*m `by_name`
+        // lookups (each drop rescanning the whole aged prefix). One pass here,
+        // then `pop_first` for the rest, is n + k. The pass is
+        // `v20mips::aged_block_ticks`, the function its tests exercise: an
+        // inline copy would let the tested code and the run code drift.
+        let mut bc_left: std::collections::VecDeque<u64> = if crate::v20mips::on() {
+            crate::v20mips::aged_block_ticks(
+                self.kept.iter().map(|(&tick, name)| {
+                    let (f, fmt) = self.by_name.get(name).map_or((0, u32::MAX), |s| {
+                        (s.kept_frame, crate::v20mips::format_of(&s.key))
+                    });
+                    (tick, f, fmt)
+                }),
+                frame,
+            )
+            .into()
+        } else {
+            std::collections::VecDeque::new()
+        };
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_one(frame, &mut bc_left) else { break };
             free += bytes;
         }
     }
@@ -1727,8 +1759,38 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        let name = self.drop_name()?;
+        self.forget(&name, frame)
+    }
+
+    // porto: V20 one drop for the trim, the found block-compressed tick or the
+    // oldest kept one; `forget` charges both arms the same counters.
+    /// One drop for the trim: the next aged block-compressed tick while any is
+    /// left, the least recently kept one after that (the switch-off order).
+    /// `bc_left` is filled once per trim, so this costs no scan.
+    fn drop_one(
+        &mut self,
+        frame: u64,
+        bc_left: &mut std::collections::VecDeque<u64>,
+    ) -> Option<u64> {
+        while let Some(tick) = bc_left.pop_front() {
+            let Some(name) = self.kept.remove(&tick) else { continue };
+            return self.forget(&name, frame);
+        }
+        self.drop_oldest(frame)
+    }
+
+    /// The name of the least recently kept texture, taken off the kept list.
+    fn drop_name(&mut self) -> Option<Name> {
+        self.kept.pop_first().map(|(_, name)| name)
+    }
+
+    /// Removes `name` from `by_name` and charges the drop to every counter the
+    /// switch-on and switch-off paths both report. One function, so a counter
+    /// added to one arm and not the other cannot make the two arms of a V20 A/B
+    /// differ in what they count.
+    fn forget(&mut self, name: &Name, frame: u64) -> Option<u64> {
+        let s = self.by_name.remove(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
