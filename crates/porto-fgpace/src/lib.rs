@@ -271,6 +271,22 @@ pub fn sleep(left: Duration) -> Duration {
     if on() { sleep_for(left) } else { left }
 }
 
+/// Whether V22 keeps frame generation on larp's own presenting side where
+/// the Streamline backend was picked (`streamline`: `LARP_FG_BACKEND=streamline`,
+/// the F10 menu's frame generation pacing, or `larp run`'s pick for MFG
+/// Unlocker; `larp-gpu`'s `slfg::backend_streamline`). On, V22's pacer is
+/// the one that runs: Streamline is not started, and this says so. Off,
+/// larp's choice stands.
+pub fn keeps_own_pacer(streamline: bool) -> bool {
+    let keeps = streamline && on();
+    if keeps {
+        tracing::warn!(
+            "frame generation: {SWITCH}=1, so larp's own presenting side runs, paced by V22;              the Streamline backend (LARP_FG_BACKEND, the F10 menu, MFG Unlocker's pick) is              not started"
+        );
+    }
+    keeps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
