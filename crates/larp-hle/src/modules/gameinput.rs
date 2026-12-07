@@ -812,7 +812,28 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let menu = menu_input(&pads, &keys);
+        let held = larp_gpu::pipeline::holding_input();
+        // porto: E22 diagnostic (LARP_E22_INPUT_PROBE, off) -- which of the two
+        // blocks, once per state change, so a run says why the title never saw
+        // a scripted press instead of leaving it to guesswork.
+        if porto_e22::input_probe() {
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
+            let now = u8::from(menu) | (u8::from(held) << 1);
+            if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+                tracing::info!(
+                    menu,
+                    held,
+                    pad_buttons = format_args!("{:#x}", pads.iter().flatten().fold(0u32, |b, p| b | p.buttons)),
+                    keys = keys.len(),
+                    "E22 input: blocked={} (menu={} holding_input={})",
+                    menu || held,
+                    menu,
+                    held
+                );
+            }
+        }
+        let blocked = menu || held;
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

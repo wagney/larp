@@ -266,6 +266,7 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "porto-e21probe",
+ "porto-e22",
  "porto-fgpace",
  "porto-v16",
  "tracing",
@@ -287,6 +288,7 @@ dependencies = [
  "larp-pe",
  "larp-tracy",
  "opus-pure",
+ "porto-e22",
  "porto-v16",
  "tracing",
  "windows",
@@ -458,6 +460,14 @@ name = "porto-e21probe"
 version = "0.1.0"
 dependencies = [
  "tracing",
+]
+
+[[package]]
+name = "porto-e22"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]

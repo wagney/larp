@@ -43,6 +43,8 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
+    // porto: E22 probe and arm state, said once at startup (both off by default).
+    tracing::info!("{}", porto_e22::enabled_line());
     vec![
         kernel::module(),
         xgameruntime::module(),

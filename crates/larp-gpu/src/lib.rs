@@ -213,3 +213,11 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// porto: E22 (`LARP_E22_PRIORITY=aux|both`, off) — the priority an auxiliary
+/// thread takes instead of `base`. The `critical` arm is at `placement.rs`'s
+/// `frame_thread`, because `host::on_frame_thread` keeps only the first
+/// callback and that one is already set.
+pub fn e22_aux_priority(base: i32) -> i32 {
+    porto_e22::aux_priority(base)
+}

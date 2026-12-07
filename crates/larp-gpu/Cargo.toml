@@ -21,6 +21,8 @@ larp-shader.workspace = true
 porto-fgpace = { path = "../porto-fgpace" }
 # porto: E21's counters-only probe (LARP_E21_PROBE), moesuito-dev/porto#608.
 porto-e21probe = { path = "../porto-e21probe" }
+# porto: E22 thread priorities (LARP_E22_PRIORITY, off)
+porto-e22 = { path = "../porto-e22" }
 # porto: V16 texture and streaming stats
 porto-v16 = { path = "../porto-v16" }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }

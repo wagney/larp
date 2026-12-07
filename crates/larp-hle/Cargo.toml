@@ -32,6 +32,8 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
+# porto: E22 thread priorities (LARP_E22_PROBE, LARP_E22_PRIORITY, both off)
+porto-e22 = { path = "../porto-e22" }
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",

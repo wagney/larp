@@ -261,8 +261,16 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    // porto: E22 the frame-thread callback is also what raises the `critical`
+    // arm's priority and what the probe notes a thread with. On a host whose
+    // cores are all alike (`chosen()` is `None`, as machine A's runs show)
+    // nothing is bound, so with the old guard the `critical` arm was a second
+    // control under another name. `bind` still returns early when nothing is
+    // bound, so upstream's behaviour with E22 off is unchanged.
+    if bound_to().is_some() || porto_e22::raises_critical() || porto_e22::probe_on() {
         larp_gpu::on_frame_thread(frame_thread);
+    }
+    if bound_to().is_some() {
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
@@ -348,6 +356,24 @@ pub fn title_thread() {
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
+    // porto: E22 (LARP_E22_PROBE / LARP_E22_PRIORITY, off) — the `critical`
+    // arm extends THIS function, not the hook: `host::on_frame_thread` keeps
+    // only the first callback, and this is it.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+        };
+        // SAFETY: this thread's own handle and priority.
+        let id = unsafe { GetCurrentThreadId() };
+        let base = unsafe { GetThreadPriority(GetCurrentThread()) };
+        let want = porto_e22::critical_priority(base);
+        if want != base {
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), want) };
+        }
+        porto_e22::note_thread(id, std::thread::current().name().unwrap_or("frame"));
+    }
     bind(current_thread(), Side::Layer);
 }
 

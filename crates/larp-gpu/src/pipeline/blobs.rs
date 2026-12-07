@@ -703,7 +703,16 @@ fn send(job: Job) -> bool {
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                // porto: E22 (LARP_E22_PRIORITY=aux|both, off) — one step lower.
+                let base = THREAD_PRIORITY_BELOW_NORMAL;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(crate::e22_aux_priority(base.0)));
+                        // porto: E22 the probe records this thread too, so the
+                        // `aux` arm's effect is visible in the report.
+                        #[cfg(windows)]
+                        porto_e22::note_thread(
+                            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+                            std::thread::current().name().unwrap_or("aux"),
+                        );
             }
             for job in jobs {
                 match job {

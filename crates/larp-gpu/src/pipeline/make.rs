@@ -1729,9 +1729,22 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // SAFETY: a plain call on our own thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
-                    let priority =
+                    let base =
                         if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
-                    let _ = SetThreadPriority(GetCurrentThread(), priority);
+                    // porto: E22 (LARP_E22_PRIORITY=aux|both, off) — one step
+                    // lower than upstream's choice; off, it is that choice.
+                    let _ = SetThreadPriority(
+                        GetCurrentThread(),
+                        THREAD_PRIORITY(crate::e22_aux_priority(base.0)),
+                    );
+                    // porto: E22 the probe notes this thread, so the `aux`
+                    // arm's effect is visible in the report. Its own name, so
+                    // the steady and hold-role workers are told apart at once.
+                    #[cfg(windows)]
+                    porto_e22::note_thread(
+                        GetCurrentThreadId(),
+                        std::thread::current().name().unwrap_or("larp-pipelines"),
+                    );
                 }
             }
             let began = Instant::now();
