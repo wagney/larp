@@ -70,22 +70,46 @@ fn readback_buffer(size: u64) -> Option<ID3D12Resource> {
     out
 }
 
+fn is_unordered_view(view: &View) -> bool {
+    matches!(view, View::Unordered(..) | View::Placed(true, ..))
+}
+
 fn collect_outputs(
     views: &[View],
     targets: &[usize],
-) -> (Vec<(Arc<crate::resource::HostTexture>, bool)>, Vec<(u64, u64)>) {
+) -> (
+    Vec<(Arc<crate::resource::HostTexture>, bool)>,
+    Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+) {
     let mut textures: Vec<(Arc<crate::resource::HostTexture>, bool)> = Vec::new();
-    let mut buffers = Vec::new();
+    let mut buffers: Vec<(Arc<crate::shadow::Shadow>, u64, u64)> = Vec::new();
     for view in views {
         let placed = crate::descriptor::host::placed_texture(view);
         let eff = placed.as_ref().unwrap_or(view);
+        if !is_unordered_view(eff) {
+            continue;
+        }
+        // 1. Resolve any unordered buffer view (both `View::Unordered` and
+        //    `View::Placed(true, ..)`) to the exact host `Shadow` copy that the
+        //    shader's own descriptor slot is bound to (covers both `heapfeed`
+        //    and `shadow::find` copies).
+        if let Some((found, addr, len)) = crate::descriptor::host::buffer_copy(eff) {
+            if len > 0 && !buffers.iter().any(|(_, a, _)| *a == addr) {
+                buffers.push((Arc::clone(&found), addr, len));
+            }
+            continue;
+        }
+        // 2. Fallback for desc-less `View::Unordered` buffer or UAV texture.
         if let View::Unordered(r, _, _) = *eff {
             if let Some((ptr, bytes)) = crate::resource::buffer_bytes(r as This) {
-                if bytes > 0 {
-                    let addr = ptr as u64;
-                    if !buffers.iter().any(|&(a, _)| a == addr) {
-                        buffers.push((addr, bytes));
-                    }
+                let probe_len = bytes.min(V21B_MAX_READBACK_BYTES);
+                let addr = ptr as u64;
+                if probe_len > 0
+                    && !buffers.iter().any(|(_, a, _)| *a == addr)
+                    && let Some(shadow) = crate::heapfeed::holding(addr, probe_len)
+                        .or_else(|| crate::shadow::find(addr, probe_len))
+                {
+                    buffers.push((shadow, addr, bytes));
                 }
             } else if let Some(tex) = crate::resource::host_copy_made(r as This)
                 && !textures.iter().any(|(t, _)| Arc::ptr_eq(t, &tex))
@@ -108,7 +132,7 @@ fn copy_output(
     site: Site,
     list: &HostList,
     textures: &[(Arc<crate::resource::HostTexture>, bool)],
-    buffers: &[(u64, u64)],
+    buffers: &[(Arc<crate::shadow::Shadow>, u64, u64)],
     make_self_copy: bool,
 ) -> Option<V21bStaging> {
     if buffers.is_empty() && textures.is_empty() {
@@ -117,14 +141,10 @@ fn copy_output(
     }
 
     // 1. Prefer the first UAV buffer (e.g. V5 compute write-only buffer).
-    for &(addr, raw_len) in buffers {
-        let len = raw_len.min(V21B_MAX_READBACK_BYTES);
+    for (shadow, addr, raw_len) in buffers {
+        let Some(offset) = shadow.offset_in(*addr) else { continue };
+        let len = (*raw_len).min(V21B_MAX_READBACK_BYTES).min(shadow.left(*addr));
         if len == 0 {
-            continue;
-        }
-        let Some(shadow) = crate::heapfeed::holding(addr, len) else { continue };
-        let Some(offset) = shadow.offset_in(addr) else { continue };
-        if shadow.left(addr) < len {
             continue;
         }
         let Some(staging) = readback_buffer(len) else {
@@ -339,5 +359,19 @@ pub(crate) fn drain_completed(finished: u64) {
             }
             let _ = v21b::run_controls(site, left_bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unordered_view_matches_both_resource_and_placed_uavs() {
+        assert!(is_unordered_view(&View::Unordered(1, 0, None)));
+        assert!(is_unordered_view(&View::Placed(true, [1; 14], [0; 16])));
+        assert!(!is_unordered_view(&View::Placed(false, [1; 14], [0; 16])));
+        assert!(!is_unordered_view(&View::Shader(1, None)));
+        assert!(!is_unordered_view(&View::Constant(0x1000, 64)));
     }
 }
