@@ -1,21 +1,14 @@
-//! V21c's context reader (porto#616): the head of the graphics context that the
-//! probe's stop rule needs, read on the title's thread before the title's own
-//! `gfx_dispatch` runs.
+//! V21c's context reader (porto#616): reads the graphics context on the title's
+//! thread before `gfx_dispatch` runs, for both the counters-only probe
+//! ([`read`] / [`read_with`], head-only) and the direct compute-pass recorder
+//! ([`read_direct`] / [`read_direct_with`], [`queued_barriers`], [`BarrierFlush`]).
 //!
 //! A port of victory-native's reader (`crates/victory-loader/src/v5_context.rs`
-//! and `v5_context/live.rs`), limited to the head: the list, the program and its
-//! pipeline, root signature and the kind word (victory's reader takes the kind
-//! from another record when the pipeline matches its cache; that cache comparison
-//! is not ported, so the kind here is always the program's own), the dirty and
-//! callback words that say whether a
-//! flush would stop on this call, and the two shader-visible heap pointers. It
-//! does not read the tables, the root views or the constants: the stop rule does
-//! not need them.
-//!
-//! Every read is fallible. A null, out-of-range or unreadable address is a
-//! [`ReadFailure`], never a fault and never a panic. Reads go through the kernel
-//! (`ReadProcessMemory` of our own process), so a bad title address comes back as
-//! a failed read.
+//! and `v5_context/live.rs`). Every read is fallible: a null, out-of-range, or
+//! unreadable address returns [`ReadFailure`] or [`DirectRefusal`] without
+//! faulting or panicking. Process reads go through `ReadProcessMemory`, and
+//! descriptor record reads verify readability before reading through
+//! `descriptor::read_record`'s seqlock.
 
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -39,11 +32,28 @@ const CTX_CALLBACK: u64 = 0x122c0;
 /// The dirty bits (40 and 41) that ask for the callback. victory-native
 /// v5_context.rs:67.
 const CALLBACK_BITS: u64 = 0x300_0000_0000;
+/// The graphics context's cached root signature. victory-native v4_oracle.rs `GFX.root_sig_cache`.
+const CTX_ROOT_SIG_CACHE: u64 = 0x32150;
+/// The graphics context's table override pointers (4 groups). victory-native v4_oracle.rs `GFX.table_override`.
+const CTX_TABLE_OVERRIDE: u64 = 0x32160;
+/// The graphics context's cached table handles (4 groups). victory-native v4_oracle.rs `GFX.table_cache`.
+const CTX_TABLE_CACHE: u64 = 0x479e0;
+/// Dirty bits set when the root signature changes (`0x70 << 32`).
+const ROOT_SIG_DIRTY_BITS: u64 = 0x70 << 32;
 
 /// The program record's block is read as one window at `program + 0x108`, 0x20
 /// bytes. victory-native v5_context/live.rs:138.
 const PROGRAM_WINDOW: u64 = 0x108;
 const PROGRAM_WINDOW_LEN: usize = 0x20;
+/// Full program block read for direct recording: `+0xe8..+0x128` (layout pointers
+/// + table indices + counts + root sig + PSO). victory-native v5_context.rs:49.
+const PROGRAM_FULL_BASE: u64 = 0xe8;
+const PROGRAM_FULL_LEN: usize = 0x128 - 0xe8;
+const PROGRAM_TABLE_GROUPS: usize = 4;
+const PROGRAM_TABLE_INDEX_AT: usize = 0x108 - 0xe8;
+const PROGRAM_CONST_COUNT_AT: usize = 0x10f - 0xe8;
+const PROGRAM_SRV_COUNT_AT: usize = 0x111 - 0xe8;
+const PROGRAM_UAV_COUNT_AT: usize = 0x113 - 0xe8;
 /// The root signature, in the program record. Absolute: the block at 0xe8
 /// (victory-native v5_context.rs:49) plus `ROOT_SIG` 0x30 (v5_context.rs:57).
 const PROGRAM_ROOT_SIG: u64 = 0x118;
@@ -61,6 +71,65 @@ const IMAGE_VIEW_HEAP: u64 = 0x75e_7390;
 /// v5_context/live.rs:99.
 const IMAGE_SAMPLER_HEAP: u64 = 0x75e_73d8;
 
+/// The context's holder and queued barrier group count. victory-native
+/// v5_context/live.rs:103-104.
+pub const HOLDER_OFFSET: u64 = 0x12780;
+pub const BARRIER_COUNT_OFFSET: u64 = HOLDER_OFFSET + 0x1b1a0;
+
+/// The engine's barrier flush (`gfx_flush_pending_barriers`), build 1.0.2.1.
+/// victory-native v2_hooks.rs:22.
+pub const BARRIER_FLUSH_RVA: u32 = 0x4e34010;
+pub const BARRIER_FLUSH_WINDOW: usize = 32;
+pub const BARRIER_FLUSH_BLAKE3: &str =
+    "8b4d1bd8c684e29f82bbf103cc8b7accc1c0fcd08bc4639b2aed25bd398d9ad5";
+
+/// Maximum views a direct compute dispatch carries (victory-native `DIRECT_VIEWS`).
+pub const DIRECT_VIEWS: usize = 8;
+
+/// Flat slot arrays in the graphics context (victory-native v5_context.rs `FLAT`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatKind {
+    ShaderResource,
+    Unordered,
+    Constant,
+}
+
+struct Flat {
+    kind: FlatKind,
+    count_at: usize,
+    objects: u64,
+    len: u32,
+    inline: Option<u64>,
+    handle_at: u64,
+}
+
+const FLAT: [Flat; 3] = [
+    Flat {
+        kind: FlatKind::ShaderResource,
+        count_at: 0x0b,
+        objects: 0x40,
+        len: 1840,
+        inline: Some(0x6200),
+        handle_at: 0x18,
+    },
+    Flat {
+        kind: FlatKind::Unordered,
+        count_at: 0x0d,
+        objects: 0x39c0,
+        len: 880,
+        inline: None,
+        handle_at: 0x18,
+    },
+    Flat {
+        kind: FlatKind::Constant,
+        count_at: 0x0f,
+        objects: 0x5540,
+        len: 408,
+        inline: Some(0x70c0),
+        handle_at: 0x38,
+    },
+];
+
 /// Our own bound, not victory-native's: a pointer at or above the user-mode
 /// address limit (2^47 on x64) cannot be a title address, so it is refused before
 /// any read.
@@ -69,6 +138,21 @@ const USER_LIMIT: u64 = 0x8000_0000_0000;
 /// Title memory. `false`: not readable, or only part of it is.
 pub trait Memory {
     fn read(&self, at: u64, out: &mut [u8]) -> bool;
+
+    /// Reads the first three words (`[tag, index, generation]`) of a descriptor
+    /// record at `handle`. Process memory probes readability first and then uses
+    /// `descriptor::read_record` so concurrent striped writes cannot tear.
+    fn read_descriptor_words3(&self, handle: u64) -> Option<[u32; 3]> {
+        let mut b = [0u8; 12];
+        if !self.read(handle, &mut b) {
+            return None;
+        }
+        Some([
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        ])
+    }
 }
 
 /// The title's memory, read by the kernel (`ReadProcessMemory` of our process).
@@ -99,6 +183,15 @@ impl Memory for Process {
             )
         };
         ok != 0 && done == out.len()
+    }
+
+    fn read_descriptor_words3(&self, handle: u64) -> Option<[u32; 3]> {
+        let mut probe = [0u8; 16];
+        let probe_len = if handle.is_multiple_of(16) { 16 } else { 12 };
+        if !self.read(handle, &mut probe[..probe_len]) {
+            return None;
+        }
+        Some(crate::descriptor::read_record::<3>(handle))
     }
 }
 
@@ -302,6 +395,380 @@ fn field(window: &[u8], at: u64) -> u64 {
             u64::from_le_bytes(w)
         }
         None => 0,
+    }
+}
+
+/// The two shader-visible descriptor heaps bound on the title's context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Heaps {
+    pub views: u64,
+    pub samplers: u64,
+}
+
+/// One descriptor table entry read from the title's context for direct recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectView {
+    pub at: u16,
+    pub unordered: u16,
+    /// First three 32-bit words of the record (`[tag, index, generation]`).
+    pub words: [u32; 3],
+}
+
+/// Full compute-dispatch payload read from the title's context at `gfx_dispatch`
+/// (pure Rust; no D3D12 types cross the hook boundary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Direct {
+    pub list: u64,
+    pub pipeline: u64,
+    pub heaps: Heaps,
+    pub groups: [u32; 3],
+    pub root_index: u32,
+    pub len: u32,
+    pub count: u32,
+    pub views: [DirectView; DIRECT_VIEWS],
+}
+
+/// Why a dispatch could not be admitted or recorded directly; falls back to the
+/// title's own `gfx_dispatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectRefusal {
+    Reader(ReadFailure),
+    Clean,
+    Shape,
+    Layout,
+    SlotRange,
+    NoDescriptor,
+    InlineData,
+    ConstantView,
+    NullView,
+    TooManyViews,
+    NoBarrierFlush,
+    BarrierCountRead,
+    ListClosed,
+    PipelineMaking,
+    PipelineOdd(&'static str),
+    RecordFailed(&'static str),
+    Unreadable(&'static str),
+    /// The recorder answered Ok, but its Dispatch never reached a host list
+    /// (direct::checked): the call would be lost with larp's path skipped, so
+    /// it is counted as lost and larp's path runs it.
+    Lost,
+}
+
+impl From<ReadFailure> for DirectRefusal {
+    fn from(f: ReadFailure) -> Self {
+        Self::Reader(f)
+    }
+}
+
+impl DirectRefusal {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Reader(f) => f.name(),
+            Self::Clean => "Clean",
+            Self::Shape => "Shape",
+            Self::Layout => "Layout",
+            Self::SlotRange => "SlotRange",
+            Self::NoDescriptor => "NoDescriptor",
+            Self::InlineData => "InlineData",
+            Self::ConstantView => "ConstantView",
+            Self::NullView => "NullView",
+            Self::TooManyViews => "TooManyViews",
+            Self::NoBarrierFlush => "NoBarrierFlush",
+            Self::BarrierCountRead => "BarrierCountRead",
+            Self::ListClosed => "ListClosed",
+            Self::PipelineMaking => "PipelineMaking",
+            Self::PipelineOdd(why) => why,
+            Self::RecordFailed(why) => why,
+            Self::Unreadable(why) => why,
+            Self::Lost => "Lost",
+        }
+    }
+}
+
+fn read_u64(mem: &dyn Memory, at: u64, what: &'static str) -> Result<u64, DirectRefusal> {
+    let mut b = [0u8; 8];
+    if mem.read(at, &mut b) {
+        Ok(u64::from_le_bytes(b))
+    } else {
+        Err(DirectRefusal::Unreadable(what))
+    }
+}
+
+fn read_u16(mem: &dyn Memory, at: u64, what: &'static str) -> Result<u16, DirectRefusal> {
+    let mut b = [0u8; 2];
+    if mem.read(at, &mut b) {
+        Ok(u16::from_le_bytes(b))
+    } else {
+        Err(DirectRefusal::Unreadable(what))
+    }
+}
+
+fn u64_at(slice: &[u8], off: usize) -> u64 {
+    let mut w = [0u8; 8];
+    w.copy_from_slice(&slice[off..off + 8]);
+    u64::from_le_bytes(w)
+}
+
+/// Reads the full direct compute-dispatch payload from `ctx` before the title's
+/// `gfx_dispatch` runs.
+pub fn read_direct(ctx: u64, image_base: usize, groups: [u32; 3]) -> Result<Direct, DirectRefusal> {
+    read_direct_with(&Process, ctx, image_base, groups)
+}
+
+/// [`read_direct`] over any memory.
+pub fn read_direct_with(
+    mem: &dyn Memory,
+    ctx: u64,
+    image_base: usize,
+    groups: [u32; 3],
+) -> Result<Direct, DirectRefusal> {
+    if ctx == 0 {
+        return Err(ReadFailure::ContextNull.into());
+    }
+    in_user(ctx)?;
+
+    let list = word(mem, ctx + CTX_LIST, ReadFailure::ListRead)?;
+    if list == 0 {
+        return Err(ReadFailure::ListNull.into());
+    }
+    in_user(list)?;
+
+    let mut dirty = word(mem, ctx + CTX_DIRTY, ReadFailure::DirtyRead)?;
+    dirty |= word(mem, ctx + CTX_PENDING, ReadFailure::PendingRead)? & MERGE_TO_COMPUTE;
+    if dirty & CALLBACK_BITS != 0 {
+        let callback = word(mem, ctx + CTX_CALLBACK, ReadFailure::CallbackRead)?;
+        if callback != 0 {
+            return Err(ReadFailure::Callback.into());
+        }
+    }
+
+    let program = word(mem, ctx + CTX_PROGRAM, ReadFailure::ProgramRead)?;
+    if program == 0 {
+        return Err(ReadFailure::ProgramNull.into());
+    }
+    in_user(program)?;
+
+    let mut prog = [0u8; PROGRAM_FULL_LEN];
+    if !mem.read(program + PROGRAM_FULL_BASE, &mut prog) {
+        return Err(ReadFailure::ProgramBlockRead.into());
+    }
+    let pipeline = u64_at(&prog, (PROGRAM_PSO - PROGRAM_FULL_BASE) as usize);
+    let root_signature = u64_at(&prog, (PROGRAM_ROOT_SIG - PROGRAM_FULL_BASE) as usize);
+    if pipeline == 0 {
+        return Err(ReadFailure::PipelineNull.into());
+    }
+    if root_signature == 0 {
+        return Err(ReadFailure::RootSignatureNull.into());
+    }
+    in_user(pipeline)?;
+    in_user(root_signature)?;
+
+    let kind = word(mem, program + PROGRAM_KIND, ReadFailure::ProgramKindRead)?;
+    if (kind >> 56) & 3 == 2 {
+        return Err(ReadFailure::ProgramKind.into());
+    }
+
+    if image_base == 0 {
+        return Err(ReadFailure::ImageBase.into());
+    }
+    let base = image_base as u64;
+    in_user(base)?;
+    let view_heap = word(mem, base + IMAGE_VIEW_HEAP, ReadFailure::HeapGlobalRead)?;
+    let sampler_heap = word(mem, base + IMAGE_SAMPLER_HEAP, ReadFailure::HeapGlobalRead)?;
+    if view_heap == 0 || sampler_heap == 0 {
+        return Err(ReadFailure::HeapGlobal.into());
+    }
+    in_user(view_heap)?;
+    in_user(sampler_heap)?;
+
+    if dirty == 0 {
+        return Err(DirectRefusal::Clean);
+    }
+
+    if prog[PROGRAM_CONST_COUNT_AT] != 0
+        || prog[PROGRAM_SRV_COUNT_AT] != 0
+        || prog[PROGRAM_UAV_COUNT_AT] != 0
+    {
+        return Err(DirectRefusal::Shape);
+    }
+
+    let mut bits = dirty;
+    let cached_sig = read_u64(mem, ctx + CTX_ROOT_SIG_CACHE, "root_sig_cache")?;
+    if cached_sig != root_signature {
+        bits |= ROOT_SIG_DIRTY_BITS;
+    }
+
+    // Find the single table group the engine would fill from the flat slots.
+    let mut new_group: Option<(usize, u8)> = None;
+    for group in 0..PROGRAM_TABLE_GROUPS {
+        let root_index = prog[PROGRAM_TABLE_INDEX_AT + group];
+        if root_index == 0xff {
+            continue;
+        }
+        let off = (group as u64) * 8;
+        let cached = read_u64(mem, ctx + CTX_TABLE_CACHE + off, "table_cache")?;
+        let over = read_u64(mem, ctx + CTX_TABLE_OVERRIDE + off, "table_override")?;
+        let dirty_or_empty = ((bits >> group) & 0x1011) != 0 || cached == 0;
+        if dirty_or_empty && over == 0 && new_group.replace((group, root_index)).is_some() {
+            return Err(DirectRefusal::Shape);
+        }
+    }
+    let (group, root_index) = new_group.ok_or(DirectRefusal::Shape)?;
+
+    let layout = u64_at(&prog, group * 8);
+    if layout == 0 {
+        return Err(DirectRefusal::Layout);
+    }
+    in_user(layout)?;
+
+    let mut layout_head = [0u8; 8];
+    if !mem.read(layout + 8, &mut layout_head) {
+        return Err(DirectRefusal::Unreadable("layout_head"));
+    }
+    let len = u32::from(u16::from_le_bytes([layout_head[0], layout_head[1]]));
+    let counts = FLAT
+        .each_ref()
+        .map(|f| usize::from(layout_head[f.count_at - 8]));
+    let total: usize = counts.iter().sum();
+    if total > DIRECT_VIEWS {
+        return Err(DirectRefusal::TooManyViews);
+    }
+
+    let mut entries_bytes = [0u8; DIRECT_VIEWS * 4];
+    if total > 0 && !mem.read(layout + 0x18, &mut entries_bytes[..total * 4]) {
+        return Err(DirectRefusal::Unreadable("layout_entries"));
+    }
+
+    let mut direct = Direct {
+        list,
+        pipeline,
+        heaps: Heaps {
+            views: view_heap,
+            samplers: sampler_heap,
+        },
+        groups,
+        root_index: u32::from(root_index),
+        len,
+        count: 0,
+        views: [DirectView::default(); DIRECT_VIEWS],
+    };
+
+    let mut cursor = 0usize;
+    for (f, count) in FLAT.iter().zip(counts) {
+        for _ in 0..count {
+            let e = u32::from_le_bytes([
+                entries_bytes[cursor],
+                entries_bytes[cursor + 1],
+                entries_bytes[cursor + 2],
+                entries_bytes[cursor + 3],
+            ]);
+            cursor += 4;
+            let (from, at) = (e & 0x7ff, (e >> 16) & 0x3ff);
+            if at >= direct.len {
+                return Err(DirectRefusal::Layout);
+            }
+            if from >= f.len {
+                return Err(DirectRefusal::SlotRange);
+            }
+            if let Some(inline) = f.inline {
+                let inline_len = read_u16(mem, ctx + inline + u64::from(from) * 2, "inline_len")?;
+                if inline_len != 0 {
+                    return Err(DirectRefusal::InlineData);
+                }
+            }
+            if f.kind == FlatKind::Constant {
+                return Err(DirectRefusal::ConstantView);
+            }
+            let object = read_u64(mem, ctx + f.objects + u64::from(from) * 8, "slot_object")?;
+            if object == 0 {
+                return Err(DirectRefusal::NullView);
+            }
+            in_user(object)?;
+            let handle = read_u64(mem, object + f.handle_at, "object_handle")?;
+            if handle == 0 {
+                return Err(DirectRefusal::NoDescriptor);
+            }
+            in_user(handle)?;
+            let words = mem
+                .read_descriptor_words3(handle)
+                .ok_or(DirectRefusal::Unreadable("view_record"))?;
+            let slot = direct
+                .views
+                .get_mut(direct.count as usize)
+                .ok_or(DirectRefusal::TooManyViews)?;
+            *slot = DirectView {
+                at: at as u16,
+                unordered: u16::from(f.kind == FlatKind::Unordered),
+                words,
+            };
+            direct.count += 1;
+        }
+    }
+
+    Ok(direct)
+}
+
+/// Number of barrier groups queued on `ctx`'s holder.
+pub fn queued_barriers(ctx: u64) -> Option<u32> {
+    queued_barriers_with(&Process, ctx)
+}
+
+/// [`queued_barriers`] over any memory.
+pub fn queued_barriers_with(mem: &dyn Memory, ctx: u64) -> Option<u32> {
+    if ctx == 0 || ctx >= USER_LIMIT {
+        return None;
+    }
+    let mut b = [0u8; 4];
+    mem.read(ctx + BARRIER_COUNT_OFFSET, &mut b)
+        .then(|| u32::from_le_bytes(b))
+}
+
+/// The engine's `gfx_flush_pending_barriers` entry, verified by BLAKE3 window hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarrierFlush(usize);
+
+impl BarrierFlush {
+    /// Returns `Some` only if the 32 bytes at `BARRIER_FLUSH_RVA` match the known
+    /// build 1.0.2.1 window hash.
+    ///
+    /// # Safety
+    /// `base` is the mapped title image of `image_len` bytes, which remains mapped.
+    pub unsafe fn find(base: usize, image_len: usize) -> Option<Self> {
+        let rva = BARRIER_FLUSH_RVA as usize;
+        if rva.checked_add(BARRIER_FLUSH_WINDOW)? > image_len {
+            return None;
+        }
+        // SAFETY: `rva + BARRIER_FLUSH_WINDOW <= image_len` in the mapped image.
+        let window =
+            unsafe { std::slice::from_raw_parts((base + rva) as *const u8, BARRIER_FLUSH_WINDOW) };
+        (blake3::hash(window).to_hex().as_str() == BARRIER_FLUSH_BLAKE3).then_some(Self(base + rva))
+    }
+
+    /// Raw entry address (for atomic storage across install/hook).
+    pub fn as_raw(self) -> usize {
+        self.0
+    }
+
+    /// Reconstructs from a stored [`BarrierFlush::as_raw`] address.
+    ///
+    /// # Safety
+    /// `addr` must have been returned by [`BarrierFlush::find`] for the active image.
+    pub unsafe fn from_raw(addr: usize) -> Self {
+        Self(addr)
+    }
+
+    /// Flushes queued pending barriers on `ctx`'s holder.
+    ///
+    /// # Safety
+    /// Must be called on the title thread that owns `ctx`, when `ctx` has a live
+    /// command list and `self` points to `gfx_flush_pending_barriers`.
+    pub unsafe fn flush(self, ctx: u64) {
+        // SAFETY: `self.0` is the verified `gfx_flush_pending_barriers(holder)` entry.
+        let flush_fn: unsafe extern "system" fn(u64) =
+            unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u64)>(self.0) };
+        // SAFETY: caller guarantees `ctx` owns the holder on this thread.
+        unsafe { flush_fn(ctx + HOLDER_OFFSET) };
     }
 }
 
@@ -584,5 +1051,201 @@ mod tests {
             names.insert(f.name());
         }
         assert_eq!(names.len(), all.len(), "names are unique");
+    }
+
+    const LAYOUT: u64 = 0x8_0000_0000;
+    const OBJ0: u64 = 0x9_0000_0000;
+    const OBJ1: u64 = 0x9_1000_0000;
+    const HANDLE0: u64 = 0xa_0000_0000;
+    const HANDLE1: u64 = 0xa_1000_0000;
+
+    fn good_direct() -> Sparse {
+        let mut m = good();
+        m.put(CTX + CTX_DIRTY, 1);
+        m.put(CTX + CTX_ROOT_SIG_CACHE, ROOT);
+        m.bytes(PROGRAM + PROGRAM_FULL_BASE, &[0; PROGRAM_FULL_LEN]);
+        m.put(PROGRAM + PROGRAM_PSO, PIPE);
+        m.put(PROGRAM + PROGRAM_ROOT_SIG, ROOT);
+        // 4 table indices, 0xff unused; group 0 at root index 0.
+        m.bytes(
+            PROGRAM + PROGRAM_FULL_BASE + PROGRAM_TABLE_INDEX_AT as u64,
+            &[0, 0xff, 0xff, 0xff],
+        );
+        m.put(PROGRAM + PROGRAM_FULL_BASE, LAYOUT);
+        m.put(CTX + CTX_TABLE_CACHE, 0);
+        m.put(CTX + CTX_TABLE_OVERRIDE, 0);
+
+        // Layout: len = 2, 0 SRVs, 2 UAVs, 0 CBVs.
+        let mut head = [0u8; 8];
+        head[0..2].copy_from_slice(&2u16.to_le_bytes());
+        head[0x0d - 8] = 2;
+        m.bytes(LAYOUT + 8, &head);
+
+        let uav_flat = &FLAT[1];
+        let e0: u32 = 1 | (0 << 16);
+        let e1: u32 = 2 | (1 << 16);
+        m.bytes(LAYOUT + 0x18, &e0.to_le_bytes());
+        m.bytes(LAYOUT + 0x1c, &e1.to_le_bytes());
+
+        m.put(CTX + uav_flat.objects + 1 * 8, OBJ0);
+        m.put(CTX + uav_flat.objects + 2 * 8, OBJ1);
+        m.put(OBJ0 + uav_flat.handle_at, HANDLE0);
+        m.put(OBJ1 + uav_flat.handle_at, HANDLE1);
+        m.bytes(HANDLE0, &1u32.to_le_bytes());
+        m.bytes(HANDLE0 + 4, &10u32.to_le_bytes());
+        m.bytes(HANDLE0 + 8, &20u32.to_le_bytes());
+        m.bytes(HANDLE1, &1u32.to_le_bytes());
+        m.bytes(HANDLE1 + 4, &30u32.to_le_bytes());
+        m.bytes(HANDLE1 + 8, &40u32.to_le_bytes());
+        m
+    }
+
+    #[test]
+    fn direct_reader_reads_two_uavs() {
+        let d = read_direct_with(&good_direct(), CTX, IMAGE, [1, 1, 1]).expect("direct read");
+        assert_eq!(d.list, LIST);
+        assert_eq!(d.pipeline, PIPE);
+        assert_eq!(
+            d.heaps,
+            Heaps {
+                views: VIEW,
+                samplers: SAMP
+            }
+        );
+        assert_eq!(d.root_index, 0);
+        assert_eq!(d.len, 2);
+        assert_eq!(d.count, 2);
+        assert_eq!(
+            d.views[0],
+            DirectView {
+                at: 0,
+                unordered: 1,
+                words: [1, 10, 20]
+            }
+        );
+        assert_eq!(
+            d.views[1],
+            DirectView {
+                at: 1,
+                unordered: 1,
+                words: [1, 30, 40]
+            }
+        );
+    }
+
+    #[test]
+    fn direct_reader_refuses_clean_and_odd_shapes() {
+        let mut m = good_direct();
+        m.put(CTX + CTX_DIRTY, 0);
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::Clean)
+        );
+
+        let mut m = good_direct();
+        m.bytes(
+            PROGRAM + PROGRAM_FULL_BASE + PROGRAM_CONST_COUNT_AT as u64,
+            &[1],
+        );
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::Shape)
+        );
+
+        let mut m = good_direct();
+        m.bytes(
+            PROGRAM + PROGRAM_FULL_BASE + PROGRAM_TABLE_INDEX_AT as u64,
+            &[0xff, 0xff, 0xff, 0xff],
+        );
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::Shape)
+        );
+    }
+
+    #[test]
+    fn direct_reader_refuses_bad_layout_slot_inline_cbv_null_and_missing_desc() {
+        let mut m = good_direct();
+        m.put(PROGRAM + PROGRAM_FULL_BASE, 0);
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::Layout)
+        );
+
+        let mut m = good_direct();
+        // `at` = 2 >= len (2)
+        m.bytes(LAYOUT + 0x18, &(1u32 | (2 << 16)).to_le_bytes());
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::Layout)
+        );
+
+        let mut m = good_direct();
+        // `from` = 880 >= uav_flat.len
+        m.bytes(LAYOUT + 0x18, &(880u32 | (0 << 16)).to_le_bytes());
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::SlotRange)
+        );
+
+        let mut m = good_direct();
+        m.put(CTX + FLAT[1].objects + 1 * 8, 0);
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::NullView)
+        );
+
+        let mut m = good_direct();
+        m.put(OBJ0 + FLAT[1].handle_at, 0);
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::NoDescriptor)
+        );
+
+        // Inline SRV data refused.
+        let mut m = good_direct();
+        let mut head = [0u8; 8];
+        head[0..2].copy_from_slice(&2u16.to_le_bytes());
+        head[0x0b - 8] = 1;
+        m.bytes(LAYOUT + 8, &head);
+        m.bytes(LAYOUT + 0x18, &(0u32 | (0 << 16)).to_le_bytes());
+        m.bytes(CTX + FLAT[0].inline.unwrap(), &16u16.to_le_bytes());
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::InlineData)
+        );
+
+        // Constant view refused.
+        let mut m = good_direct();
+        let mut head = [0u8; 8];
+        head[0..2].copy_from_slice(&2u16.to_le_bytes());
+        head[0x0f - 8] = 1;
+        m.bytes(LAYOUT + 8, &head);
+        m.bytes(LAYOUT + 0x18, &(0u32 | (0 << 16)).to_le_bytes());
+        m.bytes(CTX + FLAT[2].inline.unwrap(), &0u16.to_le_bytes());
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::ConstantView)
+        );
+
+        // More than DIRECT_VIEWS entries refused before reading entries.
+        let mut m = good_direct();
+        let mut head = [0u8; 8];
+        head[0..2].copy_from_slice(&16u16.to_le_bytes());
+        head[0x0d - 8] = (DIRECT_VIEWS as u8) + 1;
+        m.bytes(LAYOUT + 8, &head);
+        assert_eq!(
+            read_direct_with(&m, CTX, IMAGE, [1, 1, 1]),
+            Err(DirectRefusal::TooManyViews)
+        );
+    }
+
+    #[test]
+    fn queued_barriers_reads_count_and_bounds_checks_ctx() {
+        let mut m = Sparse::default();
+        m.put(CTX + BARRIER_COUNT_OFFSET, 3);
+        assert_eq!(queued_barriers_with(&m, CTX), Some(3));
+        assert_eq!(queued_barriers_with(&m, 0), None);
+        assert_eq!(queued_barriers_with(&m, USER_LIMIT), None);
     }
 }

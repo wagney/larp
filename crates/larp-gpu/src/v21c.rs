@@ -25,6 +25,10 @@ use windows::core::Interface;
 /// `larp_hle::v21c::reader`.
 pub use crate::v21c_reader as reader;
 
+/// The direct compute recorder, re-exported so the app's hook reaches it
+/// through `larp_hle::v21c::direct`.
+pub use crate::v21c_direct as direct;
+
 /// The switch that turns the probe on.
 pub const SWITCH: &str = "LARP_V21C_PROBE";
 

@@ -545,6 +545,7 @@ pub(crate) struct State {
     /// While an operation that binds (an indirect execution) runs: its
     /// sample of the switches stands for the bind inside it.
     mode_pinned: bool,
+    v21c_held: crate::v21c_direct::Held, // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
 }
 
 /// A block of one host list's scratch memory that [`State::place`] packs
@@ -941,6 +942,7 @@ impl State {
         self.last_indirect_refresh = [None; 2];
         // The staged slots its lists named may be given back.
         self.live.end();
+        self.v21c_held.done(); // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -2857,6 +2859,7 @@ impl State {
             mode: _,
             toggles: _,
             mode_pinned,
+            v21c_held, // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2948,6 +2951,7 @@ impl State {
         cached_uavs[0].reuse();
         cached_uavs[1].reuse();
         *mode_pinned = false;
+        v21c_held.done(); // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
     }
 
     /// Samples the live switches once for the operation that begins
@@ -3408,6 +3412,70 @@ impl State {
         self.host_roots[1] = 0;
         self.invalidate_roots_bp(1);
     }
+
+    // porto: begin V21c recorder helpers (LARP_V21C_PASS), moesuito-dev/porto#616.
+    pub(crate) fn v21c_put_list(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+    ) -> Option<(u64, u64)> {
+        if !self.mode_pinned {
+            self.mode = self.sample_modes();
+        }
+        let (chunk, offset) = self.put(list, heap_key, host, words)?;
+        let view = self.list_views.get(&(heap_key, chunk)).copied()?;
+        Some((host.gpu_handle(view).ptr, offset))
+    }
+
+    pub(crate) fn v21c_prepare_bind(
+        &mut self,
+        list: &HostList,
+        heaps: [usize; 2],
+        host_heaps: [Option<ID3D12DescriptorHeap>; 2],
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        name: &str,
+    ) {
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
+        let l = &list.list;
+        if self.host_heaps != heaps {
+            host_heaps.iter().flatten().for_each(|h| list.keep(h));
+            // SAFETY: an open host list and shader-visible heaps kept above.
+            unsafe { l.SetDescriptorHeaps(&host_heaps) };
+            self.host_heaps = heaps;
+            self.host_roots = [0; 2];
+            self.invalidate_roots();
+            self.sent.begin(false);
+        }
+        let root_raw = root.as_raw() as usize;
+        if self.host_roots[1] != root_raw {
+            // SAFETY: an open host list and live root signature kept below.
+            unsafe { l.SetComputeRootSignature(root) };
+            self.host_roots[1] = root_raw;
+            list.keep(root);
+        }
+        let pso_raw = pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
+            // SAFETY: an open host list and live pipeline kept below.
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso_raw;
+            list.used_pipeline(name);
+            list.keep(pso);
+            list.keep(root);
+        }
+        self.sent.begin(true);
+        self.invalidate_roots_bp(1);
+    }
+
+    pub(crate) fn v21c_hold_table(&mut self, table: std::sync::Arc<crate::v21c_direct::Table>) {
+        self.v21c_held.push(table);
+        count_dispatched();
+    }
+    // porto: end V21c recorder helpers (LARP_V21C_PASS), moesuito-dev/porto#616.
 
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host

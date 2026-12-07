@@ -1,0 +1,1318 @@
+//! V21c direct compute-pass recorder (moesuito-dev/porto#616): records a
+//! single-table compute pass straight onto larp's `HostList` and `draw::State`
+//! behind `LARP_V21C_PASS=direct` (off by default), without the title's
+//! `gfx_dispatch` or larp's general `State::bind` path.
+//!
+//! Derived from `victory-native`'s V5 direct recorder (`crates/victory-gpu/src/draw/v5_direct.rs`
+//! and `crates/victory-core/src/v5_dispatch.rs`), adapted to larp's synchronous
+//! per-list recording (`list::try_with_state` -> `State::dispatch_v21c_direct`),
+//! `HostHeap`, `Shadow`, and `SLOT_TABLES` / `SLOT_STRIDES` / `SLOT_SHIFTS`.
+//!
+//! **Invariance before fallback:** every fallible check (pipeline shape, view
+//! records, host buffer copies, dynamic descriptor slots, scratch table list)
+//! runs before any D3D12 command is emitted onto `list.list`, so any refusal
+//! falls back cleanly to the title's `gfx_dispatch` with zero commands lost.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use larp_shader::emit::{SLOT_SHIFTS, SLOT_TABLES};
+use larp_shader::RootType;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+use crate::askwhy::{Ask, Who};
+use crate::descriptor::host::HostHeap;
+use crate::host::HostList;
+use crate::object::This;
+use crate::pipeline::host::{HostPipeline, Stage};
+use crate::pipeline::Translated;
+use crate::shadow::Shadow;
+use crate::v21c_reader::{Direct, DirectRefusal, DirectView, DIRECT_VIEWS};
+
+/// Switch enabling the V21c recorder (`direct`) or baseline call-site timing (`time`).
+pub const SWITCH: &str = "LARP_V21C_PASS";
+
+/// Optional comma-separated control flags (`wrong-output`, `new-tables`).
+pub const CONTROL_SWITCH: &str = "LARP_V21C_CONTROL";
+
+/// Maximum user-data dwords the direct recorder copies to root constants.
+pub const MOST_DWORDS: usize = 16;
+
+/// Maximum cached descriptor tables kept across dispatches.
+pub const MOST_TABLES: usize = 64;
+
+/// Cap per-window latency sample buffers so memory stays bounded on long runs.
+const MAX_SAMPLES: usize = 100_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Record admitted compute passes directly onto `HostList` and skip `original`.
+    Direct,
+    /// Run `original` unchanged while timing it at the V21c call site.
+    Time,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Controls {
+    /// Give every UAV view in a table a null view, so the pass writes no output (deliberate-error control).
+    pub wrong_output: bool,
+    /// Bypass the descriptor table cache and allocate fresh slots on every call.
+    pub new_tables: bool,
+}
+
+pub fn parse_mode(value: Option<&OsStr>) -> Option<Mode> {
+    let raw = value?.to_str()?.trim();
+    if raw.is_empty() || raw == "0" {
+        return None;
+    }
+    if raw.eq_ignore_ascii_case("direct") {
+        Some(Mode::Direct)
+    } else if raw.eq_ignore_ascii_case("time") {
+        Some(Mode::Time)
+    } else {
+        tracing::warn!("V21c direct: ignoring unknown {SWITCH}={raw:?} (expected direct or time)");
+        None
+    }
+}
+
+pub fn parse_controls(value: Option<&OsStr>) -> Controls {
+    let Some(raw) = value.and_then(|v| v.to_str()) else {
+        return Controls::default();
+    };
+    let mut controls = Controls::default();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if part.eq_ignore_ascii_case("wrong-output") {
+            controls.wrong_output = true;
+        } else if part.eq_ignore_ascii_case("new-tables") {
+            controls.new_tables = true;
+        } else {
+            tracing::warn!("V21c direct: ignoring unknown {CONTROL_SWITCH} flag {part:?}");
+        }
+    }
+    controls
+}
+
+#[inline]
+pub fn mode() -> Option<Mode> {
+    static MODE: OnceLock<Option<Mode>> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(std::env::var_os(SWITCH).as_deref()))
+}
+
+#[inline]
+pub fn on() -> bool {
+    mode().is_some()
+}
+
+#[inline]
+pub fn is_direct() -> bool {
+    mode() == Some(Mode::Direct)
+}
+
+#[inline]
+pub fn is_time() -> bool {
+    mode() == Some(Mode::Time)
+}
+
+#[inline]
+pub fn controls() -> Controls {
+    static CONTROLS: OnceLock<Controls> = OnceLock::new();
+    *CONTROLS.get_or_init(|| parse_controls(std::env::var_os(CONTROL_SWITCH).as_deref()))
+}
+
+/// Plain-value extract of a `TablePlan` for device-free validation tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableCheck {
+    pub slot: u8,
+    pub indexed_empty: bool,
+    pub has_cbv: bool,
+    pub half_dwords_empty: bool,
+    pub named_len: usize,
+}
+
+/// Plain-value extract of a `HostPipeline` for device-free validation tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipeParts {
+    pub compute: bool,
+    pub stages: usize,
+    pub quad: bool,
+    pub words: Vec<(RootType, u8, u32)>,
+    pub user_data: Option<(u32, u32)>,
+    pub root_srvs: Vec<(u8, u32)>,
+    pub root_cbvs: usize,
+    pub root_uavs: usize,
+    pub lists: bool,
+    pub memory: bool,
+    pub structures: bool,
+    pub walks_listed: bool,
+    pub heap_structures: bool,
+    pub has_half_views: bool,
+    pub tables: Vec<TableCheck>,
+    pub is_builder_or_skipped: bool,
+}
+
+/// Validated root parameter layout of a direct-recordable compute pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipeSpec {
+    pub param: u32,
+    pub dwords: usize,
+    pub place: usize,
+    pub tables_param: u32,
+    pub shifts_param: Option<u32>,
+    pub reach: usize,
+}
+
+impl PipeSpec {
+    pub fn check(parts: &PipeParts, table: u32) -> Result<Self, &'static str> {
+        if parts.is_builder_or_skipped {
+            return Err("builder or skipped pipeline");
+        }
+        if parts.stages != 1 {
+            return Err("pipeline has more than one stage");
+        }
+        if !parts.compute {
+            return Err("pipeline is not compute");
+        }
+        if parts.quad {
+            return Err("pipeline uses quad mask variant");
+        }
+        if parts.root_cbvs != 0 || parts.root_uavs != 0 {
+            return Err("shader has root CBVs or root UAVs");
+        }
+        if parts.memory || parts.structures || parts.walks_listed || parts.heap_structures {
+            return Err("shader uses memory or ray-tracing structures");
+        }
+        if parts.has_half_views {
+            return Err("shader uses half-view twins");
+        }
+
+        let Some((param, dwords)) = parts.user_data else {
+            return Err("shader has no user-data constant parameter");
+        };
+        let dwords = dwords as usize;
+        if dwords == 0 || dwords > MOST_DWORDS {
+            return Err("user-data constants do not fit");
+        }
+        if parts.words.len() != 1 {
+            return Err("shader does not read exactly one user-data word");
+        }
+        let (root_type, slot, index) = parts.words[0];
+        if root_type != RootType::Table || u32::from(slot) != table {
+            return Err("user-data word does not name the candidate table");
+        }
+        let place = index as usize;
+        if place >= dwords {
+            return Err("user-data dword lies past parameter size");
+        }
+
+        let mut reach = 0usize;
+        for tp in &parts.tables {
+            if u32::from(tp.slot) != table
+                || !tp.indexed_empty
+                || tp.has_cbv
+                || !tp.half_dwords_empty
+            {
+                return Err("shader table plan is of another shape");
+            }
+            reach = reach.max(tp.named_len);
+        }
+
+        let mut tables_param = None;
+        let mut shifts_param = None;
+        for &(srv_slot, srv_param) in &parts.root_srvs {
+            if srv_slot == SLOT_TABLES {
+                if tables_param.replace(srv_param).is_some() {
+                    return Err("duplicate SLOT_TABLES root SRV");
+                }
+            } else if srv_slot == SLOT_SHIFTS {
+                if shifts_param.replace(srv_param).is_some() {
+                    return Err("duplicate SLOT_SHIFTS root SRV");
+                }
+            } else {
+                return Err("shader has unsupported root SRVs");
+            }
+        }
+
+        let Some(tables_param) = tables_param.filter(|_| parts.lists) else {
+            return Err("shader does not read its view table through SLOT_TABLES");
+        };
+
+        Ok(Self {
+            param,
+            dwords,
+            place,
+            tables_param,
+            shifts_param,
+            reach,
+        })
+    }
+}
+
+struct Pipe {
+    title: usize,
+    table: u32,
+    spec: PipeSpec,
+    pso: ID3D12PipelineState,
+    root: ID3D12RootSignature,
+    stores: bool,
+    name: String,
+}
+
+thread_local! {
+    static PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+}
+
+enum Lookup {
+    Is(usize),
+    Making,
+    Odd(&'static str),
+}
+
+fn translated_of(s: &Stage) -> Option<&Translated> {
+    if s.quad {
+        s.shader.quad_translated()
+    } else {
+        s.shader.translated()
+    }
+}
+
+fn parts_of(host: &HostPipeline, title: usize) -> PipeParts {
+    let builder_or_skipped =
+        crate::pipeline::is_builder(title as This) || crate::pipeline::is_skipped(title as This);
+    let Some(stage) = host.stages.first() else {
+        return PipeParts {
+            compute: host.compute,
+            stages: host.stages.len(),
+            quad: false,
+            words: Vec::new(),
+            user_data: None,
+            root_srvs: Vec::new(),
+            root_cbvs: 0,
+            root_uavs: 0,
+            lists: false,
+            memory: false,
+            structures: false,
+            walks_listed: false,
+            heap_structures: false,
+            has_half_views: false,
+            tables: Vec::new(),
+            is_builder_or_skipped: builder_or_skipped,
+        };
+    };
+    let t = translated_of(stage);
+    PipeParts {
+        compute: host.compute,
+        stages: host.stages.len(),
+        quad: stage.quad,
+        words: t.map_or_else(Vec::new, |t| {
+            t.host
+                .user_data
+                .iter()
+                .map(|u| (u.root, u.slot, u.index))
+                .collect()
+        }),
+        user_data: stage.user_data,
+        root_srvs: stage.root_srvs.clone(),
+        root_cbvs: stage.root_cbvs.len(),
+        root_uavs: stage.root_uavs.len(),
+        lists: stage.plan.lists,
+        memory: stage.plan.memory,
+        structures: stage.plan.structures,
+        walks_listed: stage.walks_listed,
+        heap_structures: stage.heap_structures,
+        has_half_views: t.is_some_and(|t| !t.host.half_views.is_empty()),
+        tables: stage
+            .plan
+            .tables
+            .iter()
+            .map(|tp| TableCheck {
+                slot: tp.slot,
+                indexed_empty: tp.indexed.is_empty(),
+                has_cbv: tp
+                    .used
+                    .iter()
+                    .any(|u| u.kind == larp_shader::ResourceType::Cbv),
+                half_dwords_empty: tp.half_dwords.is_empty(),
+                named_len: tp.named.len(),
+            })
+            .collect(),
+        is_builder_or_skipped: builder_or_skipped,
+    }
+}
+
+impl Pipe {
+    fn find(pipes: &mut Vec<Pipe>, title: usize, table: u32) -> Lookup {
+        if let Some(i) = pipes
+            .iter()
+            .position(|p| p.title == title && p.table == table)
+        {
+            return Lookup::Is(i);
+        }
+        let Some(host) = crate::pipeline::host_pipeline(title as This) else {
+            return Lookup::Making;
+        };
+        let parts = parts_of(host, title);
+        let spec = match PipeSpec::check(&parts, table) {
+            Ok(spec) => spec,
+            Err(why) => return Lookup::Odd(why),
+        };
+        let stores = host
+            .stages
+            .first()
+            .and_then(translated_of)
+            .is_some_and(|t| t.stores);
+        pipes.push(Pipe {
+            title,
+            table,
+            spec,
+            pso: host.pso.clone(),
+            root: host.root.clone(),
+            stores,
+            name: host.name.clone(),
+        });
+        Lookup::Is(pipes.len() - 1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Key {
+    heap: (usize, u64),
+    len: u32,
+    views: [(DirectView, u64); DIRECT_VIEWS],
+}
+
+impl Key {
+    fn same_views(&self, other: &Key) -> bool {
+        self.heap == other.heap
+            && self.len == other.len
+            && self.views.iter().zip(&other.views).all(|(a, b)| a.0 == b.0)
+    }
+}
+
+struct Tables<T>(Vec<(Key, Arc<T>)>);
+
+impl<T> Tables<T> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn get(&self, key: &Key) -> Option<Arc<T>> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, table)| table.clone())
+    }
+
+    fn put(&mut self, key: Key, table: Arc<T>) {
+        self.0.retain(|(k, _)| !k.same_views(&key));
+        if self.0.len() >= MOST_TABLES {
+            self.0.remove(0);
+        }
+        self.0.push((key, table));
+    }
+}
+
+/// Dynamic host descriptor slots held for a cached direct-dispatch table.
+pub(crate) struct Table {
+    heap: usize,
+    host_id: u64,
+    first: u32,
+    n: u32,
+    _shifts: Option<ID3D12Resource>,
+    _buffers: [Option<Arc<Shadow>>; DIRECT_VIEWS],
+    _kept: [Option<ID3D12Resource>; DIRECT_VIEWS],
+}
+
+// SAFETY: `ID3D12Resource` COM pointers and `Arc<Shadow>` are safe to hold and
+// release from any thread; `heap` + `host_id` are verified against `SHADER_HEAPS`
+// inside `release_dynamic_for`.
+unsafe impl Send for Table {}
+// SAFETY: fields are immutable after construction and never mutated through `&Table`.
+unsafe impl Sync for Table {}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        crate::descriptor::release_dynamic_for(self.heap, self.host_id, self.first, self.n);
+    }
+}
+
+static TABLES: Mutex<Tables<Table>> = Mutex::new(Tables::new());
+
+/// Tables kept alive by a `draw::State` until its host list's submission completes.
+#[derive(Default)]
+pub(crate) struct Held(Vec<Arc<Table>>);
+
+impl Held {
+    pub(crate) fn push(&mut self, table: Arc<Table>) {
+        self.0.push(table);
+    }
+
+    pub(crate) fn done(&mut self) {
+        self.0.clear();
+    }
+}
+
+type Copy3 = (Arc<Shadow>, u64, u64);
+
+fn record_of(view: &DirectView) -> Result<crate::descriptor::View, DirectRefusal> {
+    let [tag, i, generation] = view.words;
+    if tag != crate::descriptor::VIEW_TAG {
+        return Err(DirectRefusal::RecordFailed("a record is not a view"));
+    }
+    crate::descriptor::view_at(i, generation).ok_or(DirectRefusal::RecordFailed("a view is gone"))
+}
+
+fn copy_of(view: &DirectView) -> Result<Copy3, DirectRefusal> {
+    let record = record_of(view)?;
+    let (found, addr, len) = crate::descriptor::host::buffer_copy(&record).ok_or(
+        DirectRefusal::RecordFailed("a view is of no buffer the host has"),
+    )?;
+    Ok((found.shared(), addr, len))
+}
+
+/// Whether slot `i` gets a null view for the `wrong-output` control: every UAV
+/// does, so the pass writes none of its outputs. (Orchestrator takeover,
+/// porto#614: it redirected a multi-UAV pass's UAVs to the first one, which
+/// writes the first output with values that can match it, e.g. a pass that
+/// clears two buffers to the same value; a null view writes nothing, and with
+/// V21b's poison before the recorded run the comparator must see it.)
+fn should_write_null_for_wrong_output(views: &[DirectView], i: usize, wrong_output: bool) -> bool {
+    wrong_output && views[i].unordered != 0
+}
+
+impl Table {
+    fn make(
+        host: &HostHeap,
+        key: &Key,
+        views: &[DirectView],
+        copies: &[Option<Copy3>; DIRECT_VIEWS],
+        wrong_output: bool,
+    ) -> Result<Table, DirectRefusal> {
+        let n = key.len;
+        let first = host.dynamic(n).ok_or(DirectRefusal::RecordFailed(
+            "no dynamic descriptor slots are free",
+        ))?;
+        let mut table = Table {
+            heap: key.heap.0,
+            host_id: key.heap.1,
+            first,
+            n,
+            _shifts: host.shifts_buffer().cloned(),
+            _buffers: copies.each_ref().map(|c| c.as_ref().map(|c| c.0.clone())),
+            _kept: Default::default(),
+        };
+        for k in (0..n).filter(|&k| !views.iter().any(|v| u32::from(v.at) == k)) {
+            host.make_null(first + k);
+        }
+        for (i, view) in views.iter().enumerate() {
+            let slot = first + u32::from(view.at);
+            let record = record_of(view)?;
+            if should_write_null_for_wrong_output(views, i, wrong_output) {
+                host.make_null_for(slot, &record);
+                table._kept[i] = None;
+            } else {
+                let kept = host
+                    .make_held(slot, &record)
+                    .ok_or(DirectRefusal::RecordFailed(
+                        "host buffer view could not be made",
+                    ))?;
+                table._kept[i] = Some(kept);
+            }
+        }
+        let unchanged =
+            |(view, id): &(DirectView, u64)| copy_of(view).is_ok_and(|c| c.0.id() == *id);
+        if key.views[..views.len()].iter().all(unchanged) {
+            Ok(table)
+        } else {
+            Err(DirectRefusal::RecordFailed(
+                "a buffer was remade under its view",
+            ))
+        }
+    }
+}
+
+fn direct_table(
+    host: &HostHeap,
+    key: &Key,
+    views: &[DirectView],
+    copies: &[Option<Copy3>; DIRECT_VIEWS],
+    controls: Controls,
+) -> Result<Arc<Table>, DirectRefusal> {
+    let cache = !(controls.new_tables || controls.wrong_output);
+    if cache {
+        let guard = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get(key) {
+            return Ok(hit);
+        }
+    }
+    let table = Arc::new(Table::make(
+        host,
+        key,
+        views,
+        copies,
+        controls.wrong_output,
+    )?);
+    if cache {
+        TABLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(*key, table.clone());
+    }
+    Ok(table)
+}
+
+thread_local! {
+    /// Whether the current call's `Dispatch` was recorded on a host list: reset
+    /// by [`dispatch`], set right after the `Dispatch` call (orchestrator
+    /// takeover, porto#614).
+    static LANDED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the last [`dispatch`] on this thread recorded its `Dispatch` on a
+/// host list.
+pub fn landed() -> bool {
+    LANDED.with(Cell::get)
+}
+
+/// The recorder's answer for one call, checked against whether its `Dispatch`
+/// [`landed`]: an `Ok` whose `Dispatch` never reached a host list becomes
+/// [`DirectRefusal::Lost`]. The hook then counts it as `lost` and runs larp's
+/// path, so the frame keeps the call.
+pub fn checked(result: Result<(), DirectRefusal>) -> Result<(), DirectRefusal> {
+    checked_with(result, landed())
+}
+
+/// [`checked`] with `landed` given, for the tests.
+pub fn checked_with(
+    result: Result<(), DirectRefusal>,
+    landed: bool,
+) -> Result<(), DirectRefusal> {
+    match result {
+        Ok(()) if !landed => Err(DirectRefusal::Lost),
+        other => other,
+    }
+}
+
+/// Records `d` directly onto the open `HostList` behind `d.list`.
+pub fn dispatch(d: &Direct) -> Result<(), DirectRefusal> {
+    LANDED.with(|l| l.set(false));
+    crate::list::with_recording(d.list as This, |list, state| {
+        state.dispatch_v21c_direct(list, d)
+    })
+    .unwrap_or(Err(DirectRefusal::ListClosed))
+}
+
+impl crate::draw::State {
+    pub(crate) fn dispatch_v21c_direct(
+        &mut self,
+        list: &HostList,
+        d: &Direct,
+    ) -> Result<(), DirectRefusal> {
+        let controls = controls();
+        let views = d
+            .views
+            .get(..d.count as usize)
+            .ok_or(DirectRefusal::TooManyViews)?;
+        if d.len == 0 {
+            return Err(DirectRefusal::Layout);
+        }
+        for view in views {
+            if u32::from(view.at) >= d.len {
+                return Err(DirectRefusal::Layout);
+            }
+        }
+
+        let views_heap_this = d.heaps.views as This;
+        let samplers_heap_this = d.heaps.samplers as This;
+        if views_heap_this.is_null() || samplers_heap_this.is_null() {
+            return Err(DirectRefusal::RecordFailed(
+                "a descriptor heap pointer is null",
+            ));
+        }
+        if !crate::descriptor::is_live_shader_heap(views_heap_this as usize)
+            || !crate::descriptor::is_live_shader_heap(samplers_heap_this as usize)
+        {
+            return Err(DirectRefusal::RecordFailed(
+                "a descriptor heap is not a live shader heap",
+            ));
+        }
+        let views_heap = crate::descriptor::heap(views_heap_this);
+        let samplers_heap = crate::descriptor::heap(samplers_heap_this);
+        if views_heap.samplers() || !samplers_heap.samplers() {
+            return Err(DirectRefusal::RecordFailed("descriptor heap kind mismatch"));
+        }
+        let host_views = views_heap
+            .host()
+            .ok_or(DirectRefusal::RecordFailed("view heap has no host heap"))?;
+        let host_samplers = samplers_heap
+            .host()
+            .ok_or(DirectRefusal::RecordFailed("sampler heap has no host heap"))?;
+        let heap_key = std::ptr::from_ref(views_heap) as usize;
+
+        // 1. Validate pipeline & resolve all fallible resources BEFORE touching `list.list`.
+        PIPES.with_borrow_mut(|pipes| {
+            let pipe = match Pipe::find(pipes, d.pipeline as usize, d.root_index) {
+                Lookup::Is(i) => &pipes[i],
+                Lookup::Making => return Err(DirectRefusal::PipelineMaking),
+                Lookup::Odd(why) => return Err(DirectRefusal::PipelineOdd(why)),
+            };
+
+            let mut copies: [Option<Copy3>; DIRECT_VIEWS] = Default::default();
+            let mut key = Key {
+                heap: (heap_key, host_views.id()),
+                len: d.len,
+                views: Default::default(),
+            };
+            for (i, view) in views.iter().enumerate() {
+                let copy = copy_of(view)?;
+                key.views[i] = (*view, copy.0.id());
+                copies[i] = Some(copy);
+            }
+
+            let shifts_gpu = match pipe.spec.shifts_param {
+                Some(param) => Some((
+                    param,
+                    host_views
+                        .shifts_gpu()
+                        .ok_or(DirectRefusal::RecordFailed("host heap has no shifts table"))?,
+                )),
+                None => None,
+            };
+
+            let table = direct_table(host_views, &key, views, &copies, controls)?;
+
+            let list_len = (d.len as usize).max(pipe.spec.reach);
+            let null_slot = host_views.title_null();
+            let mut stack_words = [null_slot; 32];
+            let mut heap_words = Vec::new();
+            let list_words: &mut [u32] = if list_len <= stack_words.len() {
+                &mut stack_words[..list_len]
+            } else {
+                heap_words.resize(list_len, null_slot);
+                &mut heap_words[..]
+            };
+            for view in views {
+                list_words[view.at as usize] = table.first + u32::from(view.at);
+            }
+            let (table_gpu_ptr, table_offset) = self
+                .v21c_put_list(list, heap_key, host_views, list_words)
+                .ok_or(DirectRefusal::RecordFailed(
+                    "no scratch memory for table list",
+                ))?;
+            let list_word = (table_offset * 8) as u32;
+
+            // 2. All fallible checks succeeded: record upkeep and D3D12 commands onto `list.list`.
+            for ((copy, address, len), view) in copies.iter().flatten().zip(views) {
+                let who = if view.unordered != 0 {
+                    Who::TableUav
+                } else {
+                    Who::TableSrv
+                };
+                copy.refresh(list, *address, *len, Ask::sized(who, *len));
+                if view.unordered != 0 && pipe.stores {
+                    copy.gpu_writes(list, *address, *len);
+                }
+            }
+
+            crate::cardzones::mark(list, pipe.pso.as_raw() as u64, || {
+                std::borrow::Cow::Owned(pipe.name.clone())
+            });
+
+            self.v21c_prepare_bind(
+                list,
+                [d.heaps.views as usize, d.heaps.samplers as usize],
+                [
+                    Some(host_views.heap.clone()),
+                    Some(host_samplers.heap.clone()),
+                ],
+                &pipe.pso,
+                &pipe.root,
+                &pipe.name,
+            );
+
+            let gpu_handle = windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: table_gpu_ptr,
+            };
+            // SAFETY: `list` is an open host list with descriptor heaps and compute
+            // root signature set by `v21c_prepare_bind`.
+            unsafe {
+                list.list
+                    .SetComputeRootDescriptorTable(pipe.spec.tables_param, gpu_handle);
+            }
+            if let Some((param, gpu)) = shifts_gpu {
+                // SAFETY: `list` is an open host list with compute root signature set;
+                // `table` keeps `_shifts` alive for the list's lifetime.
+                unsafe { list.list.SetComputeRootShaderResourceView(param, gpu) };
+            }
+
+            let mut words = [0u32; MOST_DWORDS];
+            words[pipe.spec.place] = list_word;
+            self.v21c_hold_table(table);
+
+            // V21b's comparator, when this is its second run: the outputs are
+            // poisoned first, so a recorded pass that does not write them cannot
+            // pass for one that does (the first run, larp's path, already wrote
+            // the right bytes into the same buffers).
+            let compare = crate::v21b::on() && crate::v21b::active_run().is_some();
+            if compare {
+                let started = Instant::now();
+                for ((copy, address, len), view) in copies.iter().flatten().zip(views) {
+                    if view.unordered != 0 {
+                        poison(list, copy, *address, *len);
+                    }
+                }
+                note_compare(started);
+            }
+
+            let [x, y, z] = d.groups;
+            // SAFETY: `list` is an open host list with descriptor heaps, compute root
+            // signature, pipeline state, and infrastructure SRVs bound above; `words`
+            // covers `pipe.spec.dwords` dwords.
+            unsafe {
+                list.list.SetComputeRoot32BitConstants(
+                    pipe.spec.param,
+                    pipe.spec.dwords as u32,
+                    words.as_ptr().cast(),
+                    0,
+                );
+                list.list.Dispatch(x, y, z);
+            }
+            LANDED.with(|l| l.set(true));
+            if compare {
+                let started = Instant::now();
+                // The views as the title's table holds them, in slot order, as
+                // larp's path hands them to the capture: the real outputs, not
+                // what a control bound in their place.
+                let mut records: Vec<(u16, crate::descriptor::View)> = views
+                    .iter()
+                    .filter_map(|v| record_of(v).ok().map(|r| (v.at, r)))
+                    .collect();
+                records.sort_by_key(|(at, _)| *at);
+                crate::v21b_readback::capture_after(
+                    list,
+                    || records.into_iter().map(|(_, r)| r).collect(),
+                    &[],
+                );
+                note_compare(started);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The byte V21b's compare writes over a recorded pass's outputs before it runs.
+const POISON_BYTE: u8 = 0xA5;
+
+/// The most bytes poisoned per output: V21b's readback cap
+/// (`v21b_readback::V21B_MAX_READBACK_BYTES`), so every byte it compares is poisoned.
+const POISON_MOST: u64 = 4 * 1024 * 1024;
+
+/// An upload buffer of [`POISON_MOST`] poison bytes, made once, on the first
+/// compared call, and kept for the process (lists in flight copy from it).
+struct PoisonSource(ID3D12Resource);
+
+// SAFETY: D3D12 resources are free-threaded; the buffer is written once, before
+// it is shared, and only read (as a copy source) afterwards.
+unsafe impl Send for PoisonSource {}
+// SAFETY: as above.
+unsafe impl Sync for PoisonSource {}
+
+fn poison_source() -> Option<&'static ID3D12Resource> {
+    static SOURCE: OnceLock<Option<PoisonSource>> = OnceLock::new();
+    SOURCE
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: POISON_MOST,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: a plain committed upload buffer on the live host device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut out,
+                    )
+                    .ok()?;
+            }
+            let buffer = out?;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: an upload buffer, mapped whole for writing, then unmapped.
+            unsafe {
+                buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)).ok()?;
+                if data.is_null() {
+                    return None;
+                }
+                std::ptr::write_bytes(data.cast::<u8>(), POISON_BYTE, POISON_MOST as usize);
+                buffer.Unmap(0, None);
+            }
+            Some(PoisonSource(buffer))
+        })
+        .as_ref()
+        .map(|s| &s.0)
+}
+
+/// Records a copy of poison bytes over the output `address..address + len` of
+/// `copy` on `list`, between the waits larp's own copies use.
+fn poison(list: &HostList, copy: &Shadow, address: u64, len: u64) {
+    let Some(source) = poison_source() else {
+        tracing::warn!("V21c direct: no poison buffer; the compare's outputs are not poisoned");
+        return;
+    };
+    let Some(offset) = copy.offset_in(address) else {
+        return;
+    };
+    let len = len.min(POISON_MOST).min(copy.left(address));
+    if len == 0 {
+        return;
+    }
+    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    // SAFETY: an open host list; live buffers; `offset + len` is inside `copy`
+    // (`left`) and `len` inside the source (`POISON_MOST`).
+    unsafe { list.list.CopyBufferRegion(&copy.buffer, offset, source, 0, len) };
+    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+}
+
+thread_local! {
+    /// Nanoseconds the comparator's own work (poison, capture) took inside the
+    /// current recorded call, so the recorder's cost per call leaves it out.
+    static COMPARE_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn note_compare(started: Instant) {
+    let ns = started.elapsed().as_nanos() as u64;
+    COMPARE_NS.with(|c| c.set(c.get().saturating_add(ns)));
+}
+
+/// Takes (and zeroes) this thread's comparator time since the last take.
+pub fn take_compare_ns() -> u64 {
+    COMPARE_NS.with(|c| c.replace(0))
+}
+
+#[derive(Default)]
+struct Stats {
+    recorded: u64,
+    fallback: u64,
+    lost: u64,
+    refused: BTreeMap<&'static str, u64>,
+    direct_ns: Vec<u64>,
+    original_ns: Vec<u64>,
+}
+
+static STATS: Mutex<Stats> = Mutex::new(Stats {
+    recorded: 0,
+    fallback: 0,
+    lost: 0,
+    refused: BTreeMap::new(),
+    direct_ns: Vec::new(),
+    original_ns: Vec::new(),
+});
+
+static HAS_ACTIVITY: AtomicBool = AtomicBool::new(false);
+
+pub fn note_recorded(elapsed_ns: u64) {
+    HAS_ACTIVITY.store(true, Ordering::Relaxed);
+    let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    s.recorded += 1;
+    if s.direct_ns.len() < MAX_SAMPLES {
+        s.direct_ns.push(elapsed_ns);
+    }
+}
+
+pub fn note_original(elapsed_ns: u64) {
+    HAS_ACTIVITY.store(true, Ordering::Relaxed);
+    let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.original_ns.len() < MAX_SAMPLES {
+        s.original_ns.push(elapsed_ns);
+    }
+}
+
+/// Counts a call the recorder did not record: [`DirectRefusal::Lost`] as
+/// `lost`, any other refusal as `fallback` under its name.
+pub fn note_refused(why: DirectRefusal) {
+    HAS_ACTIVITY.store(true, Ordering::Relaxed);
+    let mut s = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    if why == DirectRefusal::Lost {
+        s.lost += 1;
+        return;
+    }
+    s.fallback += 1;
+    *s.refused.entry(why.name()).or_default() += 1;
+}
+
+pub fn has_activity() -> bool {
+    HAS_ACTIVITY.load(Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SummaryUs {
+    n: usize,
+    mean: f64,
+    median: f64,
+    p95: f64,
+}
+
+fn summarize_ns(samples: &mut [u64]) -> SummaryUs {
+    if samples.is_empty() {
+        return SummaryUs {
+            n: 0,
+            mean: 0.0,
+            median: 0.0,
+            p95: 0.0,
+        };
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let sum: u128 = samples.iter().map(|&v| u128::from(v)).sum();
+    let mean = (sum as f64 / n as f64) / 1000.0;
+    let median = if n % 2 == 1 {
+        samples[n / 2] as f64 / 1000.0
+    } else {
+        ((samples[n / 2 - 1] + samples[n / 2]) as f64 / 2.0) / 1000.0
+    };
+    let p95_idx = ((n - 1) * 95) / 100;
+    let p95 = samples[p95_idx] as f64 / 1000.0;
+    SummaryUs {
+        n,
+        mean,
+        median,
+        p95,
+    }
+}
+
+/// Takes the current window's counters and formats a log line if any direct or
+/// timed call occurred.
+pub fn take_report_line() -> Option<String> {
+    let mut s = {
+        let mut guard = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.recorded == 0
+            && guard.fallback == 0
+            && guard.lost == 0
+            && guard.direct_ns.is_empty()
+            && guard.original_ns.is_empty()
+        {
+            return None;
+        }
+        std::mem::take(&mut *guard)
+    };
+    let d = summarize_ns(&mut s.direct_ns);
+    let o = summarize_ns(&mut s.original_ns);
+    let mode_str = match mode() {
+        Some(Mode::Direct) => "direct",
+        Some(Mode::Time) => "time",
+        None => "off",
+    };
+    Some(format!(
+        "V21c direct: mode={mode_str} recorded={} fallback={} lost={} \
+         direct_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) \
+         original_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) refused={:?}",
+        s.recorded,
+        s.fallback,
+        s.lost,
+        d.n,
+        d.mean,
+        d.median,
+        d.p95,
+        o.n,
+        o.mean,
+        o.median,
+        o.p95,
+        s.refused,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ok_without_a_landed_dispatch_is_lost() {
+        assert_eq!(checked_with(Ok(()), true), Ok(()));
+        assert_eq!(checked_with(Ok(()), false), Err(DirectRefusal::Lost));
+        assert_eq!(
+            checked_with(Err(DirectRefusal::ListClosed), false),
+            Err(DirectRefusal::ListClosed)
+        );
+        assert_eq!(
+            checked_with(Err(DirectRefusal::Layout), true),
+            Err(DirectRefusal::Layout)
+        );
+    }
+
+    #[test]
+    fn a_thread_starts_with_nothing_landed() {
+        assert!(!std::thread::spawn(landed).join().unwrap());
+    }
+
+    #[test]
+    fn a_lost_call_shows_on_the_report_line() {
+        // The only test that touches `STATS`, so the counts are its own.
+        note_refused(DirectRefusal::Lost);
+        let line = take_report_line().expect("a lost call is activity");
+        assert!(line.contains("lost=1"), "{line}");
+        assert!(line.contains("recorded=0"), "{line}");
+        assert!(line.contains("fallback=0"), "{line}");
+    }
+
+    fn good_parts() -> PipeParts {
+        PipeParts {
+            compute: true,
+            stages: 1,
+            quad: false,
+            words: vec![(RootType::Table, 0, 1)],
+            user_data: Some((0, 4)),
+            root_srvs: vec![(SLOT_TABLES, 1), (SLOT_SHIFTS, 3)],
+            root_cbvs: 0,
+            root_uavs: 0,
+            lists: true,
+            memory: false,
+            structures: false,
+            walks_listed: false,
+            heap_structures: false,
+            has_half_views: false,
+            tables: vec![TableCheck {
+                slot: 0,
+                indexed_empty: true,
+                has_cbv: false,
+                half_dwords_empty: true,
+                named_len: 2,
+            }],
+            is_builder_or_skipped: false,
+        }
+    }
+
+    #[test]
+    fn mode_and_control_parsers_default_off_and_reject_unknown() {
+        assert_eq!(parse_mode(None), None);
+        assert_eq!(parse_mode(Some(OsStr::new(""))), None);
+        assert_eq!(parse_mode(Some(OsStr::new("0"))), None);
+        assert_eq!(parse_mode(Some(OsStr::new("invalid"))), None);
+        assert_eq!(parse_mode(Some(OsStr::new("direct"))), Some(Mode::Direct));
+        assert_eq!(parse_mode(Some(OsStr::new("TIME"))), Some(Mode::Time));
+
+        assert_eq!(parse_controls(None), Controls::default());
+        assert_eq!(
+            parse_controls(Some(OsStr::new("wrong-output, new-tables"))),
+            Controls {
+                wrong_output: true,
+                new_tables: true,
+            }
+        );
+        assert_eq!(
+            parse_controls(Some(OsStr::new("unknown"))),
+            Controls::default()
+        );
+    }
+
+    #[test]
+    fn pipe_spec_accepts_valid_with_slot_tables_and_optional_shifts() {
+        let spec = PipeSpec::check(&good_parts(), 0).expect("valid compute pipe");
+        assert_eq!(spec.param, 0);
+        assert_eq!(spec.dwords, 4);
+        assert_eq!(spec.place, 1);
+        assert_eq!(spec.tables_param, 1);
+        assert_eq!(spec.shifts_param, Some(3));
+        assert_eq!(spec.reach, 2);
+
+        let mut no_shifts = good_parts();
+        no_shifts.root_srvs = vec![(SLOT_TABLES, 1)];
+        no_shifts.tables[0].named_len = 5;
+        let spec2 = PipeSpec::check(&no_shifts, 0).expect("valid without SLOT_SHIFTS");
+        assert_eq!(spec2.tables_param, 1);
+        assert_eq!(spec2.shifts_param, None);
+        assert_eq!(spec2.reach, 5);
+    }
+
+    #[test]
+    fn pipe_spec_refuses_odd_shapes() {
+        let mut p = good_parts();
+        p.stages = 2;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.compute = false;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.quad = true;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.is_builder_or_skipped = true;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.root_cbvs = 1;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.root_uavs = 1;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.memory = true;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.structures = true;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.has_half_views = true;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.user_data = Some((0, (MOST_DWORDS + 1) as u32));
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.words = vec![(RootType::Table, 1, 0)];
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.words = vec![(RootType::Table, 0, 4)];
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.tables[0].has_cbv = true;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.tables[0].indexed_empty = false;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.root_srvs.push((larp_shader::emit::SLOT_STRIDES, 2));
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.root_srvs.push((0, 9));
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.lists = false;
+        assert!(PipeSpec::check(&p, 0).is_err());
+
+        let mut p = good_parts();
+        p.root_srvs = vec![(SLOT_SHIFTS, 3)];
+        assert!(PipeSpec::check(&p, 0).is_err());
+    }
+
+    #[test]
+    fn tables_cache_hits_evicts_same_views_and_caps_at_most_tables() {
+        let mk_key = |view_id: u32, copy_id: u64| {
+            let mut views = [(DirectView::default(), 0); DIRECT_VIEWS];
+            views[0] = (
+                DirectView {
+                    at: 0,
+                    unordered: 1,
+                    words: [1, view_id, 1],
+                },
+                copy_id,
+            );
+            Key {
+                heap: (0x1000, 1),
+                len: 1,
+                views,
+            }
+        };
+
+        let mut cache: Tables<u32> = Tables::new();
+        let k1 = mk_key(1, 100);
+        let k1_remade = mk_key(1, 200);
+        cache.put(k1, Arc::new(10));
+        assert_eq!(cache.get(&k1).as_deref(), Some(&10));
+
+        // Same view words with a new buffer copy id evicts the stale table.
+        cache.put(k1_remade, Arc::new(20));
+        assert!(cache.get(&k1).is_none());
+        assert_eq!(cache.get(&k1_remade).as_deref(), Some(&20));
+
+        for i in 2..=(MOST_TABLES as u32 + 5) {
+            cache.put(mk_key(i, u64::from(i)), Arc::new(i));
+        }
+        assert_eq!(cache.0.len(), MOST_TABLES);
+        assert!(cache.get(&k1_remade).is_none());
+    }
+
+    #[test]
+    fn wrong_output_control_nulls_every_uav() {
+        let views = [
+            DirectView {
+                at: 0,
+                unordered: 0,
+                words: [1, 1, 1],
+            },
+            DirectView {
+                at: 1,
+                unordered: 1,
+                words: [1, 2, 1],
+            },
+            DirectView {
+                at: 2,
+                unordered: 1,
+                words: [1, 3, 1],
+            },
+        ];
+        assert!(!should_write_null_for_wrong_output(&views, 0, true));
+        assert!(should_write_null_for_wrong_output(&views, 1, true));
+        assert!(should_write_null_for_wrong_output(&views, 2, true));
+        assert!(!should_write_null_for_wrong_output(&views, 2, false));
+
+        let single_uav = [
+            DirectView {
+                at: 0,
+                unordered: 0,
+                words: [1, 1, 1],
+            },
+            DirectView {
+                at: 1,
+                unordered: 1,
+                words: [1, 2, 1],
+            },
+        ];
+        assert!(!should_write_null_for_wrong_output(&single_uav, 0, true));
+        assert!(should_write_null_for_wrong_output(&single_uav, 1, true));
+        assert!(!should_write_null_for_wrong_output(&single_uav, 1, false));
+    }
+
+    #[test]
+    fn summarize_ns_computes_mean_median_and_p95() {
+        let mut samples = vec![50_000, 10_000, 30_000, 20_000, 40_000];
+        let s = summarize_ns(&mut samples);
+        assert_eq!(s.n, 5);
+        assert!((s.mean - 30.0).abs() < 1e-6);
+        assert!((s.median - 30.0).abs() < 1e-6);
+        assert!((s.p95 - 40.0).abs() < 1e-6);
+
+        let empty = summarize_ns(&mut []);
+        assert_eq!(empty.n, 0);
+        assert_eq!(empty.mean, 0.0);
+    }
+}
