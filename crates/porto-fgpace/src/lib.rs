@@ -601,15 +601,66 @@ pub const DISPLAY_PACED_GAIN: f64 = 0.3;
 /// present `Shown::Kept` early.
 pub const DISPLAY_PACED_HEADROOM: Duration = Duration::from_micros(1_500);
 
+/// Display vblank grid sampled from `IDXGISwapChain::GetFrameStatistics` on a
+/// monotonic QPC millisecond clock: an exact hardware vblank timestamp
+/// (`anchor_ms`) and the display refresh period (`refresh_ms`, e.g. `8.333` at
+/// 120 Hz).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VblankGrid {
+    pub anchor_ms: f64,
+    pub refresh_ms: f64,
+}
+
+/// First display vblank at or after `at_ms` on `grid` (strictly after if
+/// `at_ms` is past the previous vblank). Returns `at_ms` unchanged if `grid`
+/// is invalid.
+pub fn next_vblank_ms(at_ms: f64, grid: VblankGrid) -> f64 {
+    if !at_ms.is_finite()
+        || !grid.anchor_ms.is_finite()
+        || !grid.refresh_ms.is_finite()
+        || grid.refresh_ms <= 0.0
+    {
+        return at_ms;
+    }
+    let k = ((at_ms - grid.anchor_ms) / grid.refresh_ms).ceil();
+    grid.anchor_ms + k * grid.refresh_ms
+}
+
+/// Target display-vblank alignment for `Shown::Kept` given the generated
+/// picture's GPU completion `gen_done_ms`, desired spacing `step_ms`, and
+/// `grid`.
+///
+/// Returns `(v_gen_ms, target_refreshes, target_kept_done_ms)`:
+/// - `v_gen_ms` is the first vblank that can display the generated picture;
+/// - `target_refreshes = round(step_ms / refresh_ms).max(1)` (e.g. `2` at 120 Hz for 60 fps);
+/// - `target_kept_done_ms = v_gen_ms + (target_refreshes - 0.5) * refresh_ms`,
+///   centering `Kept`'s GPU completion in the middle of the target refresh window
+///   so ±half a refresh of jitter stays on the target vblank.
+pub fn vblank_target_ms(gen_done_ms: f64, step_ms: f64, grid: VblankGrid) -> (f64, f64, f64) {
+    let v_gen = next_vblank_ms(gen_done_ms, grid);
+    let target_refreshes = (step_ms / grid.refresh_ms).round().max(1.0);
+    let target_kept_done = v_gen + (target_refreshes - 0.5) * grid.refresh_ms;
+    (v_gen, target_refreshes, target_kept_done)
+}
+
+/// One closed-loop step of the GPU-completion spacing offset (`adj_ms`) from a
+/// signed timing error `err_ms`: `adj' = adj - 0.3 * err_ms`, clamped to
+/// `[-0.75 * step_ms, step_ms]`.
+pub fn feedback_step_error(adj_ms: f64, err_ms: f64, step_ms: f64) -> f64 {
+    if step_ms <= 0.0 || !err_ms.is_finite() || !adj_ms.is_finite() {
+        return adj_ms;
+    }
+    (adj_ms - DISPLAY_PACED_GAIN * err_ms).clamp(-step_ms * 0.75, step_ms)
+}
+
 /// One closed-loop step of the GPU-completion spacing offset (`adj_ms`):
 /// `e = gap_ms - step_ms`, `adj' = adj - 0.3 * e`, clamped to
 /// `[-0.75 * step_ms, step_ms]`.
 pub fn feedback_step(adj_ms: f64, gap_ms: f64, step_ms: f64) -> f64 {
-    if step_ms <= 0.0 || !gap_ms.is_finite() || gap_ms < 0.0 || !adj_ms.is_finite() {
+    if !gap_ms.is_finite() || gap_ms < 0.0 {
         return adj_ms;
     }
-    let err = gap_ms - step_ms;
-    (adj_ms - DISPLAY_PACED_GAIN * err).clamp(-step_ms * 0.75, step_ms)
+    feedback_step_error(adj_ms, gap_ms - step_ms, step_ms)
 }
 
 /// Presentation time for `Shown::Kept` under [`display_paced`]:
@@ -636,10 +687,13 @@ pub fn kept_time(
 }
 
 struct DisplayPacer {
-    last_gen_done: Option<Instant>,
+    last_gen_done: Option<(Instant, Option<f64>)>,
     step_ms: f64,
     adj_ms: f64,
     gaps: Vec<f64>,
+    display_gaps: Vec<f64>,
+    target_hits: u64,
+    refresh_ms: Option<f64>,
     since: Option<Instant>,
 }
 
@@ -648,6 +702,9 @@ static DISPLAY_PACER: Mutex<DisplayPacer> = Mutex::new(DisplayPacer {
     step_ms: 16.667,
     adj_ms: 0.0,
     gaps: Vec::new(),
+    display_gaps: Vec::new(),
+    target_hits: 0,
+    refresh_ms: None,
     since: None,
 });
 
@@ -700,11 +757,54 @@ pub fn done_step(
     }
 }
 
-/// Records the graphics-queue completion time `at` of a shown picture
-/// (`kept`: `true` for the title's own picture, `false` for a generated one)
-/// and updates the closed-loop display-spacing offset when [`display_paced`]
-/// is on.
-pub fn done(kept: bool, at: Instant) {
+/// Pure pairing and vblank-aligned feedback step for [`done_vblank`].
+///
+/// When both completions carry QPC timestamps and a valid [`VblankGrid`] is
+/// present, drives `adj_ms` toward the center of the target display refresh
+/// window after the generated picture's display vblank ([`vblank_target_ms`])
+/// and returns `(gpu_gap_ms, Some(display_gap_ms), hit_target_refresh)`.
+/// Otherwise falls back cleanly to raw GPU-completion gap feedback
+/// (`gap_ms - step_ms`).
+pub fn done_vblank_step(
+    last_gen_done: &mut Option<(Instant, Option<f64>)>,
+    adj_ms: &mut f64,
+    step_ms: f64,
+    kept: bool,
+    at: Instant,
+    at_qpc_ms: Option<f64>,
+    grid: Option<VblankGrid>,
+) -> Option<(f64, Option<f64>, bool)> {
+    if !kept {
+        *last_gen_done = Some((at, at_qpc_ms));
+        return None;
+    }
+    let (gen_at, gen_qpc_ms) = last_gen_done.take()?;
+    let gpu_gap_ms = at.saturating_duration_since(gen_at).as_secs_f64() * 1000.0;
+    if step_ms <= 0.0 || gpu_gap_ms > step_ms * 4.0 {
+        return None;
+    }
+    if let (Some(g_ms), Some(k_ms), Some(gr)) = (gen_qpc_ms, at_qpc_ms, grid)
+        && gr.refresh_ms.is_finite()
+        && gr.refresh_ms > 0.0
+    {
+        let (v_gen, target_refreshes, target_kept_done) = vblank_target_ms(g_ms, step_ms, gr);
+        let err_ms = k_ms - target_kept_done;
+        *adj_ms = feedback_step_error(*adj_ms, err_ms, step_ms);
+        // One flip displays at most one picture per vblank, so Kept lands no
+        // earlier than one refresh after the generated picture's vblank.
+        let v_kept = next_vblank_ms(k_ms, gr).max(v_gen + gr.refresh_ms);
+        let display_gap_ms = v_kept - v_gen;
+        let hit_target = (display_gap_ms / gr.refresh_ms).round() as i64 == target_refreshes as i64;
+        return Some((gpu_gap_ms, Some(display_gap_ms), hit_target));
+    }
+    *adj_ms = feedback_step(*adj_ms, gpu_gap_ms, step_ms);
+    Some((gpu_gap_ms, None, false))
+}
+
+/// Records the graphics-queue completion time `at` of a shown picture, plus
+/// optional QPC millisecond timestamp and hardware [`VblankGrid`], and updates
+/// the closed-loop display-spacing offset when [`display_paced`] is on.
+pub fn done_vblank(kept: bool, at: Instant, at_qpc_ms: Option<f64>, grid: Option<VblankGrid>) {
     if !display_paced() {
         return;
     }
@@ -712,14 +812,23 @@ pub fn done(kept: bool, at: Instant) {
     let step_ms = d.step_ms;
     let mut last = d.last_gen_done;
     let mut adj = d.adj_ms;
-    let paired = done_step(&mut last, &mut adj, step_ms, kept, at);
+    let paired = done_vblank_step(&mut last, &mut adj, step_ms, kept, at, at_qpc_ms, grid);
     d.last_gen_done = last;
     d.adj_ms = adj;
+    if let Some(gr) = grid {
+        d.refresh_ms = Some(gr.refresh_ms);
+    }
     if !kept {
         return;
     }
-    if let Some(gap_ms) = paired {
-        d.gaps.push(gap_ms);
+    if let Some((gpu_gap_ms, disp_gap_ms, hit_target)) = paired {
+        d.gaps.push(gpu_gap_ms);
+        if let Some(dg) = disp_gap_ms {
+            d.display_gaps.push(dg);
+            if hit_target {
+                d.target_hits += 1;
+            }
+        }
     }
     let since = *d.since.get_or_insert(at);
     if at.saturating_duration_since(since) < LINE_EVERY {
@@ -727,16 +836,39 @@ pub fn done(kept: bool, at: Instant) {
     }
     d.since = Some(at);
     let gaps = std::mem::take(&mut d.gaps);
-    let (step_ms, adj_ms) = (d.step_ms, d.adj_ms);
+    let display_gaps = std::mem::take(&mut d.display_gaps);
+    let target_hits = std::mem::take(&mut d.target_hits);
+    let (step_ms, adj_ms, refresh_ms) = (d.step_ms, d.adj_ms, d.refresh_ms);
     drop(d);
     if !gaps.is_empty() {
         let (mean, sd, min, max) = spread(&gaps);
-        tracing::info!(
-            "frame generation display-paced (V27): gen->kept GPU gap {mean:.1} ms \
-             (sd {sd:.1}, {min:.1}..{max:.1}, n={}); target {step_ms:.1} ms; adj {adj_ms:+.1} ms",
-            gaps.len(),
-        );
+        if !display_gaps.is_empty()
+            && let Some(r_ms) = refresh_ms
+        {
+            let (dmean, dsd, _, _) = spread(&display_gaps);
+            let hit_pct = 100.0 * (target_hits as f64) / (display_gaps.len() as f64);
+            tracing::info!(
+                "frame generation display-paced (V27): gen->kept GPU gap {mean:.1} ms \
+                 (sd {sd:.1}, {min:.1}..{max:.1}, n={}); vblank display gap {dmean:.1} ms \
+                 (sd {dsd:.1}, refresh {r_ms:.2} ms, target-refresh {hit_pct:.0}%); \
+                 target {step_ms:.1} ms; adj {adj_ms:+.1} ms",
+                gaps.len(),
+            );
+        } else {
+            tracing::info!(
+                "frame generation display-paced (V27): gen->kept GPU gap {mean:.1} ms \
+                 (sd {sd:.1}, {min:.1}..{max:.1}, n={}); target {step_ms:.1} ms; adj {adj_ms:+.1} ms",
+                gaps.len(),
+            );
+        }
     }
+}
+
+/// Records the graphics-queue completion time `at` of a shown picture
+/// (`kept`: `true` for the title's own picture, `false` for a generated one)
+/// without vblank phase information (fallback path).
+pub fn done(kept: bool, at: Instant) {
+    done_vblank(kept, at, None, None);
 }
 
 /// Whether V22 keeps frame generation on larp's own presenting side where
@@ -1190,5 +1322,152 @@ mod tests {
         );
         assert_eq!(adj, before);
         assert!(last.is_none());
+    }
+
+    #[test]
+    fn v27_vblank_quantization_and_target_center_at_120hz() {
+        let grid = VblankGrid {
+            anchor_ms: 0.0,
+            refresh_ms: 8.333_333,
+        };
+        // Completed 0.5 ms after vblank 0 -> displays at vblank 1 (8.333 ms).
+        assert!((next_vblank_ms(0.5, grid) - 8.333_333).abs() < 1e-3);
+        // Completed 0.2 ms before vblank 3 (25.0 ms) -> displays at vblank 3 (25.0 ms).
+        assert!((next_vblank_ms(24.8, grid) - 25.0).abs() < 1e-3);
+        // Completed 0.2 ms after vblank 3 (25.2 ms) -> displays at vblank 4 (33.333 ms).
+        assert!((next_vblank_ms(25.2, grid) - 33.333_333).abs() < 1e-3);
+
+        // At 120 Hz with 60 fps target (step 16.667 ms -> 2 refreshes):
+        // gen_done at 25.2 ms displays at v_gen = 33.333 ms;
+        // target Kept completion is centered at v_gen + 1.5 * 8.333 = 45.833 ms.
+        let (v_gen, refreshes, target_done) = vblank_target_ms(25.2, 16.667, grid);
+        assert!((v_gen - 33.333_333).abs() < 1e-3);
+        assert_eq!(refreshes, 2.0);
+        assert!((target_done - 45.833_333).abs() < 1e-2);
+    }
+
+    #[test]
+    fn v27_done_vblank_step_pushes_boundary_pair_to_two_refreshes_and_falls_back() {
+        let grid = VblankGrid {
+            anchor_ms: 0.0,
+            refresh_ms: 8.333_333,
+        };
+        let step_ms = 16.667;
+        let t0 = Instant::now();
+        let mut last = None;
+        let mut adj = 0.0;
+
+        // Reproduce Part 1's boundary bug: gen_done at 25.5 ms (v_gen = 33.33 ms),
+        // kept_done at 40.5 ms (v_kept = 41.67 ms -> 1-refresh 8.33 ms display gap,
+        // even though raw GPU gap is 15.0 ms!).
+        // Vblank feedback must push adj positive toward target_done = 45.83 ms.
+        assert!(
+            done_vblank_step(
+                &mut last,
+                &mut adj,
+                step_ms,
+                false,
+                t0,
+                Some(25.5),
+                Some(grid)
+            )
+            .is_none()
+        );
+        let (gpu_gap, disp_gap, hit) = done_vblank_step(
+            &mut last,
+            &mut adj,
+            step_ms,
+            true,
+            t0 + Duration::from_millis(15),
+            Some(40.5),
+            Some(grid),
+        )
+        .expect("paired");
+        assert!((gpu_gap - 15.0).abs() < 0.1);
+        assert!((disp_gap.unwrap() - 8.333_333).abs() < 1e-2);
+        assert!(!hit, "1 refresh is not the 2-refresh target");
+        // err = 40.5 - 45.833 = -5.333 -> adj moves +1.60 ms (much stronger than raw +0.5 ms!).
+        assert!(adj > 1.5 && adj < 1.7, "expected ~+1.60 ms, got {adj}");
+
+        // Closed-loop convergence: starting from the same 1-refresh boundary skew,
+        // adj settles so Kept lands centered at 45.83 ms -> 2 refreshes (16.67 ms) on screen.
+        let mut hit_final = false;
+        let mut final_disp = 0.0;
+        for _ in 0..25 {
+            let gen_ms = 25.5;
+            let kept_ms = 40.5 + adj;
+            let dt = Duration::from_secs_f64((kept_ms - gen_ms).max(0.0) / 1000.0);
+            done_vblank_step(
+                &mut last,
+                &mut adj,
+                step_ms,
+                false,
+                t0,
+                Some(gen_ms),
+                Some(grid),
+            );
+            if let Some((_, Some(dg), h)) = done_vblank_step(
+                &mut last,
+                &mut adj,
+                step_ms,
+                true,
+                t0 + dt,
+                Some(kept_ms),
+                Some(grid),
+            ) {
+                final_disp = dg;
+                hit_final = h;
+            }
+        }
+        assert!(hit_final, "must converge onto 2-refresh target");
+        assert!((final_disp - 16.667).abs() < 0.05, "got {final_disp}");
+
+        // Graceful fallback when GetFrameStatistics grid is None.
+        let mut adj_fb = 0.0;
+        done_vblank_step(&mut last, &mut adj_fb, step_ms, false, t0, Some(25.5), None);
+        let (_, disp_none, hit_none) = done_vblank_step(
+            &mut last,
+            &mut adj_fb,
+            step_ms,
+            true,
+            t0 + Duration::from_micros(8_300),
+            Some(33.8),
+            None,
+        )
+        .expect("fallback paired");
+        assert!(disp_none.is_none());
+        assert!(!hit_none);
+        assert!(
+            adj_fb > 2.4 && adj_fb < 2.6,
+            "fallback matches feedback_step: {adj_fb}"
+        );
+
+        // Same-vblank completion: if Kept finishes before v_gen, one flip shows
+        // at most one picture per vblank, so display_gap_ms floors at 1 refresh.
+        let mut adj_same = 0.0;
+        done_vblank_step(
+            &mut last,
+            &mut adj_same,
+            step_ms,
+            false,
+            t0,
+            Some(25.5),
+            Some(grid),
+        );
+        let (_, disp_same, hit_same) = done_vblank_step(
+            &mut last,
+            &mut adj_same,
+            step_ms,
+            true,
+            t0 + Duration::from_millis(2),
+            Some(27.5),
+            Some(grid),
+        )
+        .expect("same-vblank paired");
+        assert!(!hit_same);
+        assert!(
+            (disp_same.unwrap() - grid.refresh_ms).abs() < 1e-2,
+            "expected 1-refresh floor, got {disp_same:?}"
+        );
     }
 }

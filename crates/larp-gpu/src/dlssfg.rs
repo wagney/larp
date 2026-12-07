@@ -1386,7 +1386,7 @@ impl Presenting {
         if ran {
             self.present();
             porto_fgpace::presented(shown == Shown::Kept); // porto: V22's pacing (LARP_V22_FG_PACING)
-            if porto_fgpace::display_paced() { crate::v27_watch::watch_done(&self.fence, self.sent, shown == Shown::Kept); } // porto: V27 display-paced completion (LARP_V27_DISPLAY_PACED)
+            if porto_fgpace::display_paced() { crate::v27_watch::watch_done(&self.fence, self.sent, shown == Shown::Kept, &self.swap_chain); } // porto: V27 display-paced completion (LARP_V27_DISPLAY_PACED)
         }
     }
 
