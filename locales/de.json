@@ -253,6 +253,7 @@
         "porto.on": "an",
         "porto.page_about.porto": "Die eigenen Schalter des Forks. Standardmäßig aus, und eine vor dem Start gesetzte Variable gewinnt.",
         "porto.section.porto": "Porto",
+        "porto.v21c_pass.help": "Native Aufzeichnung des ersten Compute-Durchgangs (V21c; Standard ein)",
         "porto.zlib_cache.help": "Cache für entpacktes zlib (Standard ein; ~11 GB auf Datenträger)",
         "setting.alpha_transmission.about": "Qualität des Lichts durch dünne Oberflächen (Blätter, Stoff).",
         "setting.alpha_transmission.label": "Lichtdurchlässigkeit",

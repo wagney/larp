@@ -209,6 +209,7 @@
         "porto.mb.2048": "2048 MB",
         "porto.fg_pacing.help": "Frame generation pacing",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",
+        "porto.v21c_pass.help": "Native recording of the first compute pass (V21c; default on)",
         "porto.zlib_cache.help": "Decoded-zlib cache (default on; ~11 GB on disk)",
         "porto.amd_only_copy.help": "Decode a copy in the crash handler (AMD)",
         "porto.low_room_mb.help": "Room under 4 GiB held for 32-bit requests",

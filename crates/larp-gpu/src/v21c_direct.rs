@@ -1,6 +1,6 @@
 //! V21c direct compute-pass recorder (moesuito-dev/porto#616): records a
 //! single-table compute pass straight onto larp's `HostList` and `draw::State`
-//! behind `LARP_V21C_PASS=direct` (off by default), without the title's
+//! behind `LARP_V21C_PASS` (`direct` by default; `0` turns it off), without the title's
 //! `gfx_dispatch` or larp's general `State::bind` path.
 //!
 //! Derived from `victory-native`'s V5 direct recorder (`crates/victory-gpu/src/draw/v5_direct.rs`
@@ -71,12 +71,27 @@ pub struct Controls {
     pub new_tables: bool,
 }
 
+/// The switch's mode: on by default (`direct`) since the class C A/B of
+/// 2026-12-08. Unset or empty is `direct`; `0`, `off` or `false` turns it off
+/// (`porto_v16::parse_default_on_flag`); `direct`, `1`, `on` or `true` is
+/// `direct`; `time` is `time`; anything else is off, with a warning.
 pub fn parse_mode(value: Option<&OsStr>) -> Option<Mode> {
-    let raw = value?.to_str()?.trim();
-    if raw.is_empty() || raw == "0" {
+    let Some(value) = value else {
+        return Some(Mode::Direct);
+    };
+    let Some(raw) = value.to_str().map(str::trim) else {
+        tracing::warn!("V21c direct: ignoring a non-UTF-8 {SWITCH}; off");
+        return None;
+    };
+    if !porto_v16::parse_default_on_flag(Some(raw)) {
         return None;
     }
-    if raw.eq_ignore_ascii_case("direct") {
+    if raw.is_empty()
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("on")
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("direct")
+    {
         Some(Mode::Direct)
     } else if raw.eq_ignore_ascii_case("time") {
         Some(Mode::Time)
@@ -1244,13 +1259,27 @@ mod tests {
     }
 
     #[test]
-    fn mode_and_control_parsers_default_off_and_reject_unknown() {
-        assert_eq!(parse_mode(None), None);
-        assert_eq!(parse_mode(Some(OsStr::new(""))), None);
-        assert_eq!(parse_mode(Some(OsStr::new("0"))), None);
-        assert_eq!(parse_mode(Some(OsStr::new("invalid"))), None);
-        assert_eq!(parse_mode(Some(OsStr::new("direct"))), Some(Mode::Direct));
+    fn mode_defaults_to_direct_and_controls_default_off() {
+        // On by default (class C, 2026-12-08): unset and empty are `direct`.
+        assert_eq!(parse_mode(None), Some(Mode::Direct));
+        assert_eq!(parse_mode(Some(OsStr::new(""))), Some(Mode::Direct));
+        assert_eq!(parse_mode(Some(OsStr::new("  "))), Some(Mode::Direct));
+        // Only an explicit off turns it off.
+        for off in ["0", " 0 ", "off", "OFF", "false", "False"] {
+            assert_eq!(parse_mode(Some(OsStr::new(off))), None, "{off:?}");
+        }
+        // The explicit values keep their meaning.
+        for direct in ["direct", "DIRECT", "1", "on", "true"] {
+            assert_eq!(
+                parse_mode(Some(OsStr::new(direct))),
+                Some(Mode::Direct),
+                "{direct:?}"
+            );
+        }
+        assert_eq!(parse_mode(Some(OsStr::new("time"))), Some(Mode::Time));
         assert_eq!(parse_mode(Some(OsStr::new("TIME"))), Some(Mode::Time));
+        // An unknown value stays off, as before.
+        assert_eq!(parse_mode(Some(OsStr::new("invalid"))), None);
 
         assert_eq!(parse_controls(None), Controls::default());
         assert_eq!(

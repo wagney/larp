@@ -253,6 +253,7 @@
         "porto.on": "开",
         "porto.page_about.porto": "分支自带的开关。默认关闭，启动前设置的变量优先。",
         "porto.section.porto": "Porto",
+        "porto.v21c_pass.help": "原生录制第一个计算通道（V21c；默认开启）",
         "porto.zlib_cache.help": "已解压 zlib 缓存（默认开启；约占 11 GB 磁盘）",
         "setting.alpha_transmission.about": "光线穿透薄表面（树叶、布料）的品质。",
         "setting.alpha_transmission.label": "薄表面透光",

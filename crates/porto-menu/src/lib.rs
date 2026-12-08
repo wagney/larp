@@ -98,6 +98,15 @@ pub const ROWS: &[Row] = &[
         when: When::NextStart,
         help: "porto.low_room_mb.help",
     },
+    Row {
+        key: "v21c_pass",
+        env: "LARP_V21C_PASS",
+        // On by default (class C): `direct` records the pass natively, `0`
+        // turns it off. `time` is a measurement mode and stays environment-only.
+        choices: &[("direct", "porto.on"), ("0", "porto.off")],
+        when: When::NextStart,
+        help: "porto.v21c_pass.help",
+    },
 ];
 
 /// Where a row's effective value came from, which the run log prints.
@@ -439,6 +448,29 @@ bvh_quality = default
                 source: Source::Environment,
             }
         );
+    }
+
+    #[test]
+    fn v21c_pass_defaults_to_direct_and_zero_turns_it_off() {
+        let row = row_for("v21c_pass").expect("the row");
+        assert_eq!(
+            effective(row, None, None, &[]),
+            Value {
+                value: "direct",
+                source: Source::Default,
+            }
+        );
+        assert_eq!(
+            effective(row, None, Some("0"), &[]),
+            Value {
+                value: "0",
+                source: Source::File,
+            }
+        );
+        // `time` is not offered: the page cannot write it to the file.
+        let mut values = BTreeMap::new();
+        values.insert("v21c_pass", "time");
+        assert_eq!(render(&values), "[porto]\n");
     }
 
     #[test]

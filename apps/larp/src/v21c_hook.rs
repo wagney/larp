@@ -16,7 +16,7 @@
 //! in the V21c direct line and is never compared as a recorder `same`.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_hle::v21b::{self, PassRun, Site};
@@ -41,6 +41,17 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// [`install`] only after the call-site patch succeeded, so a non-zero value
 /// always means the hook is in place.
 static BARRIER_FLUSH: AtomicUsize = AtomicUsize::new(0);
+
+/// Set by [`install`] when `direct` was asked for (it is the default) but the
+/// barrier-flush entry did not match this build: the recorder is then not
+/// armed, and the hook (installed for the probe or the comparator) runs the
+/// title's own path.
+static DIRECT_UNARMED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the hook records the V5 call itself (`direct` asked for and armed).
+fn recording() -> bool {
+    v21c::direct::is_direct() && !DIRECT_UNARMED.load(Ordering::Acquire)
+}
 
 /// The title's `gfx_dispatch(ctx, x, y, z) -> u64`.
 type Dispatch = extern "system" fn(u64, u64, u64, u64) -> u64;
@@ -188,7 +199,7 @@ extern "system" fn hook(ctx: u64, x: u64, y: u64, z: u64) -> u64 {
         }
     }
     let v5_pass = [x, y, z] == v21c::SITE_GROUPS;
-    if v5_pass && v21c::direct::is_direct() {
+    if v5_pass && recording() {
         if v21b::is_armed(Site::V5) {
             return compare_direct(ctx, x, y, z);
         }
@@ -213,7 +224,7 @@ extern "system" fn hook(ctx: u64, x: u64, y: u64, z: u64) -> u64 {
     v21c::site_enter();
     // With the recorder on, only the V5 pass is compared (above), so that every
     // V5 comparison is one the recorder took part in.
-    let result = if v21b::is_armed(Site::V5) && !v21c::direct::is_direct() {
+    let result = if v21b::is_armed(Site::V5) && !recording() {
         v21b::note_hook_call(Site::V5);
         let seq = v21b::next_call_seq(Site::V5);
         v21b::enter_run(Site::V5, PassRun::First, seq);
@@ -241,7 +252,7 @@ extern "system" fn hook(ctx: u64, x: u64, y: u64, z: u64) -> u64 {
 /// thread runs yet (the write over the call is not atomic).
 pub unsafe fn install(base: usize, image_len: usize) {
     let v21c_on = v21c::on();
-    let direct_on = v21c::direct::on();
+    let mut direct_on = v21c::direct::on();
     let v21b_on = v21b::on();
     if !v21b_on {
         tracing::info!(
@@ -249,7 +260,7 @@ pub unsafe fn install(base: usize, image_len: usize) {
         );
     }
     if !direct_on {
-        tracing::info!("V21c direct: off (LARP_V21C_PASS is not set)");
+        tracing::info!("V21c direct: off (LARP_V21C_PASS=0, or not direct or time)");
     }
     if !v21c_on && !direct_on && !v21b_on {
         tracing::info!("V21c probe: off (LARP_V21C_PROBE is not 1)");
@@ -271,14 +282,28 @@ pub unsafe fn install(base: usize, image_len: usize) {
         }
         return;
     }
-    IMAGE_BASE.store(base, Ordering::Release);
-    ORIGINAL.store(base + v21c::DISPATCH_RVA as usize, Ordering::Release);
     let flush = if direct_on {
         // SAFETY: `base` and `image_len` cover the mapped title image.
         unsafe { v21c::reader::BarrierFlush::find(base, image_len) }
     } else {
         None
     };
+    // `direct` is on by default: on a build whose barrier-flush entry is not
+    // the one the recorder was written for, it stays unarmed and says so, and
+    // if nothing else asked for the site, the call is not patched at all.
+    if direct_on && v21c::direct::is_direct() && flush.is_none() {
+        tracing::warn!(
+            "V21c direct: the barrier-flush entry does not match this build; not armed"
+        );
+        tracing::info!("V21c direct: armed=no");
+        DIRECT_UNARMED.store(true, Ordering::Release);
+        direct_on = false;
+        if !v21c_on && !v21b_on {
+            return;
+        }
+    }
+    IMAGE_BASE.store(base, Ordering::Release);
+    ORIGINAL.store(base + v21c::DISPATCH_RVA as usize, Ordering::Release);
     let site = base + v21c::CALL_SITE_RVA as usize;
     let old = v21c::expected_call_bytes();
     // SAFETY: `site` is the mapped call that `site_ok` just matched to `old`; the

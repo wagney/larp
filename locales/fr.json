@@ -253,6 +253,7 @@
         "porto.on": "activé",
         "porto.page_about.porto": "Les propres commutateurs du fork. Désactivés par défaut, et une variable définie avant le démarrage l'emporte.",
         "porto.section.porto": "Porto",
+        "porto.v21c_pass.help": "Enregistrement natif de la première passe de calcul (V21c ; activé par défaut)",
         "porto.zlib_cache.help": "Cache zlib décompressé (activé par défaut ; ~11 Go sur disque)",
         "setting.alpha_transmission.about": "Qualité de la lumière traversant les surfaces fines (feuilles, tissu).",
         "setting.alpha_transmission.label": "Lumière surfaces fines",

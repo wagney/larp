@@ -249,6 +249,7 @@
         "porto.on": "wł.",
         "porto.page_about.porto": "Własne przełączniki forka. Domyślnie wyłączone, a zmienna ustawiona przed startem ma pierwszeństwo.",
         "porto.section.porto": "Porto",
+        "porto.v21c_pass.help": "Natywny zapis pierwszego przebiegu obliczeniowego (V21c; domyślnie wł.)",
         "porto.zlib_cache.help": "Pamięć podręczna zlib (domyślnie wł.; ~11 GB na dysku)",
         "setting.alpha_transmission.about": "Jakość światła przechodzącego przez cienkie powierzchnie (liście, tkanina).",
         "setting.alpha_transmission.label": "Światło przez cienkie",
