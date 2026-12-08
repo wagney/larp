@@ -2247,6 +2247,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        crate::e25::note(crate::e25::Kind::Draw); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2254,11 +2255,13 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        crate::e25::note(crate::e25::Kind::Dispatch); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        crate::e25::note(crate::e25::Kind::Dispatch); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2266,6 +2269,7 @@ mod state {
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        crate::e25::note(crate::e25::Kind::Mesh); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
@@ -2284,6 +2288,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
+        crate::e25::note(crate::e25::Kind::Mesh); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
@@ -2301,6 +2306,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
+        crate::e25::note(crate::e25::Kind::DrawIndexed); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2334,7 +2340,12 @@ extern "system" fn execute_indirect(
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
-    let Some((stride, args)) = crate::signature::layout(signature) else {
+    let layout = crate::signature::layout(signature); // porto: E25 (the kind is read before the early return)
+    crate::e25::note(crate::e25::indirect_kind(match layout { // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
+        Some((_, &[[kind, ..]])) => Some(kind), // porto: E25
+        _ => None, // porto: E25
+    })); // porto: E25
+    let Some((stride, args)) = layout else { // porto: E25 (was the layout call)
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);

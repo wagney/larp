@@ -157,6 +157,11 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+/// What the title records on this thread now, as [`title_records`] last said. // porto: E25
+pub(crate) fn recording_now() -> Option<&'static str> { // porto: E25 (the phase at the seam, LARP_E25_PROBE)
+    SCOPE.get() // porto: E25
+} // porto: E25
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,
