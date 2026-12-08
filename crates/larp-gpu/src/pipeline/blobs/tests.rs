@@ -141,10 +141,20 @@ fn entry(store: &Store) -> PathBuf {
     path_of(store.entries.as_deref().unwrap(), PSO)
 }
 
+/// How long the writer may take to finish a store's entries before the
+/// test calls it hung. Only a guard against a hang: the writer is one
+/// thread below normal priority behind every test's entries, which a
+/// loaded runner has taken more than 5 s to reach, so no test asserts how
+/// soon an entry is written.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+/// Waits until the writer has finished with every entry `store` gave it
+/// (it takes each off `store.pending` once written, or once its write
+/// failed), then asserts that the entry on disk is `blob`.
 fn await_persistence(store: &Store, blob: &[u8]) {
     let path = entry(store);
-    let bytes = [header(blob).as_slice(), blob].concat();
     let began = Instant::now();
+    let bytes = [header(blob).as_slice(), blob].concat(); // porto: larp#56, upstream moved this line below its own wait (v1.3.0)
     // porto: larp#56, the writer's own signal: `forget` takes the entry out of `pending` once it is written (or failed), however slow the disk
     while store.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO) { // porto: larp#56
         assert!(began.elapsed() < Duration::from_secs(300), "the writer never finished: {path:?}"); // porto: larp#56, a hang guard only, not a latency bound
