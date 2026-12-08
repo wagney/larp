@@ -979,7 +979,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let m25 = larp_hle::m25::phase_begin(); // porto: M25
+    let v31 = larp_hle::v31::phase_enter(id); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
     let result = original(phase);
+    larp_hle::v31::phase_leave(v31); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
     larp_hle::m25::phase_end(m25, names.map(|n| n.0)); // porto: M25
     larp_hle::cardzones::title_records(before);
     result
@@ -990,7 +992,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_hle::m25::announce() && !larp_tracy::ON { // porto: M25 times the phases too
+    if !larp_hle::m25::announce() && !larp_hle::v31::on() && !larp_tracy::ON { // porto: M25 and V31 probe time the phases too
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
