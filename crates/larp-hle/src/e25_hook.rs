@@ -13,7 +13,10 @@
 //! so no byte of the title is written here. A wrapper that does not match is
 //! left alone, and the window line shows it `unarmed`.
 
+use std::sync::atomic::{AtomicUsize, Ordering}; // porto: E28 return-stub address (LARP_E28_PROBE, off), moesuito-dev/porto#713.
+
 use larp_gpu::e25::{self, WRAPPERS};
+use larp_gpu::e28; // porto: E28 seam-reach timers (LARP_E28_PROBE, off), moesuito-dev/porto#713.
 use larp_loader::callhook::{self, Regs};
 
 /// Each wrapper's prologue length in the reference build: the whole
@@ -145,8 +148,24 @@ fn place_of(name: &str) -> Option<(u32, u32, &'static str)> {
     Some((rva, len, hex))
 }
 
-unsafe extern "C" fn entered<const I: usize>(_regs: *mut Regs) {
+/// Return stub address for E28's sampled entry-to-return timing (0 when off).
+static E28_AFTER_STUB: AtomicUsize = AtomicUsize::new(0); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
+
+unsafe extern "C" fn e28_after(_rax: u64, slot: *mut u64) { // porto: E28
+    // SAFETY: `callhook::after_stub` passes a valid writable return-address slot.
+    unsafe { *slot = e28::on_wrapper_return() }; // porto: E28
+} // porto: E28
+
+unsafe extern "C" fn entered<const I: usize>(regs: *mut Regs) {
     e25::note_wrapper(I);
+    let stub = E28_AFTER_STUB.load(Ordering::Acquire); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
+    if stub != 0 { // porto: E28
+        // SAFETY: `callhook::hook_entry` passes a valid mutable `Regs` pointer.
+        let r = unsafe { &mut *regs }; // porto: E28
+        if let Some(next) = e28::on_wrapper_enter(I, r.ret, stub) { // porto: E28
+            r.ret = next; // porto: E28
+        } // porto: E28
+    } // porto: E28
 }
 
 const BEFORE: [callhook::Before; 16] = [
@@ -174,9 +193,17 @@ const BEFORE: [callhook::Before; 16] = [
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !e25::on() {
+    let e25_on = e25::on();
+    let e28_on = e28::announce(); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
+    if !e25_on && !e28_on {
         return;
     }
+    if e28_on { // porto: E28
+        match callhook::after_stub(e28_after) { // porto: E28
+            Ok(stub) => E28_AFTER_STUB.store(stub, Ordering::Release), // porto: E28
+            Err(e) => tracing::warn!(error = %e, "E28 probe: return stub not created; timing disabled"), // porto: E28
+        } // porto: E28
+    } // porto: E28
     let mut armed = 0;
     for (i, (name, _)) in WRAPPERS.iter().enumerate() {
         let Some((rva, len, hex)) = place_of(name) else {

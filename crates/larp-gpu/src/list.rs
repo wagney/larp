@@ -1021,6 +1021,7 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::Barrier); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1188,6 +1189,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1215,6 +1217,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1273,6 +1276,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1622,6 +1626,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1692,6 +1697,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -1741,6 +1747,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1787,6 +1794,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -1865,6 +1873,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -1872,6 +1881,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -1898,6 +1908,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::OtherList); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -1951,6 +1962,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
 }
@@ -1973,6 +1985,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::Barrier); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2003,6 +2016,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
@@ -2046,6 +2060,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
@@ -2053,40 +2068,50 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2095,6 +2120,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2105,6 +2131,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
@@ -2117,6 +2144,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
@@ -2124,12 +2152,14 @@ mod state {
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
         with_state(this, |_, s| s.set_view(false, slot, address, 0));
@@ -2154,26 +2184,31 @@ mod state {
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
@@ -2184,6 +2219,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2202,6 +2238,7 @@ mod state {
         depth: *const u64,
     ) {
         let _zone = larp_tracy::zone_fine!("list: targets");
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::StateSet); // porto: E28
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
         let mut fixed = [0u64; 8];
@@ -2249,6 +2286,7 @@ mod state {
         super::count_draw();
         crate::e25::note(crate::e25::Kind::Draw); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         let _v31 = crate::v31::call_guard(crate::v31::CallKind::Draw, this as usize, None); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::ListCall); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2258,6 +2296,7 @@ mod state {
         super::count_dispatch();
         crate::e25::note(crate::e25::Kind::Dispatch); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         let _v31 = crate::v31::call_guard(crate::v31::CallKind::Dispatch, this as usize, None); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::ListCall); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
@@ -2265,6 +2304,7 @@ mod state {
         super::count_dispatch();
         crate::e25::note(crate::e25::Kind::Dispatch); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         let _v31 = crate::v31::call_guard(crate::v31::CallKind::Dispatch, this as usize, None); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::ListCall); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2278,6 +2318,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
         let _v31 = crate::v31::call_guard(crate::v31::CallKind::Mesh, this as usize, None); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::ListCall); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2299,6 +2340,7 @@ mod state {
             return;
         }
         let _v31 = crate::v31::call_guard(crate::v31::CallKind::Mesh, this as usize, None); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::ListCall); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -2313,6 +2355,7 @@ mod state {
         super::count_draw();
         crate::e25::note(crate::e25::Kind::DrawIndexed); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
         let _v31 = crate::v31::call_guard(crate::v31::CallKind::DrawIndexed, this as usize, None); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+        let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::ListCall); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2345,6 +2388,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::ListCall); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     count_draw();
     let layout = crate::signature::layout(signature); // porto: E25 (the kind is read before the early return)
     crate::e25::note(crate::e25::indirect_kind(match layout { // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
@@ -2558,6 +2602,7 @@ extern "system" fn wait_value64(
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
+    let _e28 = crate::e28::list_call_guard(crate::e28::Bucket::Barrier); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     if count > 0 {

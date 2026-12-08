@@ -81,6 +81,7 @@ pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
 pub use larp_gpu::wcheap;
 pub use larp_gpu::v31; // porto: V31's counters-only probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+pub use larp_gpu::e28; // porto: E28's seam-reach timers and tag-only phase mode (LARP_E28_PROBE, LARP_PHASE_TAG, off), moesuito-dev/porto#713.
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;

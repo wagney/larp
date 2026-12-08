@@ -979,9 +979,11 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let m25 = larp_hle::m25::phase_begin(); // porto: M25
+    let e28_prev = larp_hle::e28::phase_tag_enter(names.map(|n| n.0)); // porto: E28 phase tag (LARP_E28_PHASE_TAG / LARP_E28_PROBE), moesuito-dev/porto#713.
     let v31 = larp_hle::v31::phase_enter(id); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
     let result = original(phase);
     larp_hle::v31::phase_leave(v31); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+    larp_hle::e28::phase_tag_leave(e28_prev); // porto: E28 phase tag (LARP_E28_PHASE_TAG / LARP_E28_PROBE), moesuito-dev/porto#713.
     larp_hle::m25::phase_end(m25, names.map(|n| n.0)); // porto: M25
     larp_hle::cardzones::title_records(before);
     result
@@ -993,7 +995,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let v31_on = larp_hle::v31::announce(); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
-    if !larp_hle::m25::announce() && !v31_on && !larp_tracy::ON { // porto: M25 and V31 probe time the phases too
+    let e28_tag = larp_hle::e28::announce_phase_tag(); // porto: E28 tag-only phase mode (LARP_E28_PHASE_TAG, off), moesuito-dev/porto#713.
+    let e28_on = larp_hle::e28::on(); // porto: E28 probe (LARP_E28_PROBE, off), moesuito-dev/porto#713.
+    if !larp_hle::m25::announce() && !v31_on && !e28_tag && !e28_on && !larp_tracy::ON { // porto: M25, V31 and E28/phase-tag use the phase hook
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";

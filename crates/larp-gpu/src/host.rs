@@ -15163,6 +15163,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::e25::end_frame(); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
     crate::e27::presented(); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     crate::v31::end_frame(); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+    crate::e28::end_frame(); // porto: E28 probe (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
