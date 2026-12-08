@@ -751,7 +751,9 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
-        larp_gpu::queue::on_present(stats::presented);
+        larp_gpu::queue::on_present(if super::dstorage::e23_enabled() { // porto: E23 shares the existing present callback.
+            || { super::dstorage::e23_present(); stats::presented(); }
+        } else { stats::presented });
         hub.poll();
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");

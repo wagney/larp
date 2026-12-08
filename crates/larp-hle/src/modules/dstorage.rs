@@ -306,6 +306,15 @@ struct StatusArray {
     entries: Box<[AtomicI32]>,
 }
 
+// porto: clear incomplete poll observations before an array address can be reused.
+impl Drop for StatusArray {
+    fn drop(&mut self) {
+        if stats::e23_enabled() {
+            porto_e23probe::reset(self.entries.as_ptr() as usize, None);
+        }
+    }
+}
+
 type Array = *mut Instance<StatusArray>;
 
 /// The result of the requests before entry `index`: pending, the first
@@ -321,7 +330,30 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
+    if stats::e23_enabled() { // porto: E23 diagnostic sampling, with the same status read.
+        // SAFETY: as in status_result, the calling title holds this array.
+        let entries = &unsafe { &*this }.state.entries;
+        let caller = porto_e23probe::Caller {
+            tid: e23_thread_id(),
+            main: std::thread::current().name() == Some("title-main"),
+        };
+        return porto_e23probe::poll(entries.as_ptr() as usize, index, caller, || {
+            status_result(this, index) != E_PENDING
+        });
+    }
     status_result(this, index) != E_PENDING
+}
+
+// porto: E23 distinguishes the title's main and presenting threads.
+fn e23_thread_id() -> u32 {
+    // SAFETY: GetCurrentThreadId takes no arguments or memory.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+pub(super) use stats::e23_enabled; // porto: E23 switch for the present hook.
+
+pub(super) fn e23_present() { // porto: E23 present boundary.
+    porto_e23probe::present(e23_thread_id());
 }
 
 static STATUS_VTABLE: Methods<5> = Methods([
@@ -399,6 +431,7 @@ struct Lane {
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    e23: Option<Box<porto_e23probe::Lane>>, // porto: allocated only when E23 is enabled
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -478,6 +511,9 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    if !cfg!(feature = "diagnostics") && porto_e23probe::enabled() { // porto: E23 startup check.
+        tracing::warn!("dstorage: LARP_E23_PROBE=1 requires a diagnostics build; the E23 probe is inactive");
+    }
     porto_v16::init(); // porto:
     porto_v16::zlib_cache::open(&dir); // porto:
     store::open(dir);
@@ -505,6 +541,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        let e23_wait = stats::e23_enabled().then(|| stats::e23_queue_us(job.queued)); // porto: E23
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
@@ -516,7 +553,9 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = job.into.take() {
             larp_gpu::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let served = *result.as_ref().unwrap_or(&Served::Failed);
+        let e23_read = e23_wait.map(|queue_us| (served, queue_us, stats::e23_read_us(served))); // porto: E23
+        stats::finished(&job.request, served);
         // porto: V16 request kind breakdown (failed vs plain/zlib/bcpack/zlib+bcpack)
         if porto_v16::enabled() {
             let kind = match &result {
@@ -531,7 +570,7 @@ fn work(scheduler: &'static Scheduler) {
             porto_v16::record_request(kind, u64::from(job.request.destination_size));
         }
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
+        lanes.finish(&job, result.map(drop), e23_read); // porto: E23
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -555,6 +594,7 @@ impl Lanes {
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             stats::refused();
+            if stats::e23_enabled() { porto_e23probe::staging_refused(); } // porto: E23
             return None;
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
@@ -575,12 +615,25 @@ impl Lanes {
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>, e23_read: Option<(Served, u64, u64)>) { // porto: E23
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+            }
+            if let (Some(probe), Some((served, queue_us, read_us))) = (&mut lane.e23, e23_read) { // porto: E23
+                use porto_e23probe::ReadKind;
+                let kind = match served {
+                    Served::Stored => ReadKind::Store,
+                    Served::Decoded => ReadKind::Decoded,
+                    Served::Plain => ReadKind::Plain,
+                    Served::Failed => ReadKind::Failed,
+                };
+                probe.completed(job.seq, porto_e23probe::Read {
+                    finished: std::time::Instant::now(), kind, bytes: job.request.destination_size,
+                    file_source: job.request.options & MEMORY_SOURCE == 0, queue_us, read_us,
+                });
             }
             lane.flush();
         }
@@ -615,6 +668,7 @@ impl Lanes {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    if let Some(probe) = &mut lane.e23 { probe.submitted(seq, std::time::Instant::now()); } // porto: E23
                     lane.statuses.push_back((seq, status));
                 }
             }
@@ -636,6 +690,7 @@ impl Lane {
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
+            e23: stats::e23_enabled().then(Box::default), // porto: E23
         }
     }
 
@@ -662,6 +717,7 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
+            if let Some(probe) = &mut self.e23 { probe.written(seq); } // porto: E23
         }
     }
 }
@@ -812,6 +868,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    if stats::e23_enabled() { porto_e23probe::reset(entries.as_ptr() as usize, Some(index)); } // porto: E23
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
@@ -855,6 +912,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     let mut lanes = scheduler.lock();
+    let mut e23_blocked_at = None; // porto: E23 counts the caller, not each wake-up.
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
             return; // closed: dropped (a status releases its array)
@@ -870,6 +928,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        if stats::e23_enabled() { e23_blocked_at.get_or_insert_with(std::time::Instant::now); } // porto: E23
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -881,6 +940,7 @@ fn queue(this: QueueRef, command: Command) {
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
     lane.unsubmitted.push(command);
+    if let Some(since) = e23_blocked_at { porto_e23probe::enqueue_unblocked(since); } // porto: E23
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1374,7 +1434,7 @@ mod queue_tests {
         close(b);
         assert!(!destination_in_flight(at + 64, 32));
         assert!(destination_in_flight(at + 31, 1));
-        scheduler.lock().finish(&job, Err(E_INVALIDARG));
+        scheduler.lock().finish(&job, Err(E_INVALIDARG), None); // porto: the test has no E23 sample.
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);

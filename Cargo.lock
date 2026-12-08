@@ -291,6 +291,7 @@ dependencies = [
  "larp-tracy",
  "opus-pure",
  "porto-e22",
+ "porto-e23probe",
  "porto-menu",
  "porto-v16",
  "porto-v26",
@@ -472,6 +473,13 @@ version = "0.1.0"
 dependencies = [
  "tracing",
  "windows-sys",
+]
+
+[[package]]
+name = "porto-e23probe"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]

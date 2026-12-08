@@ -43,6 +43,17 @@ pub(super) use on::*;
 #[cfg(not(feature = "diagnostics"))]
 pub(super) use off::*;
 
+// porto: E23 uses this clock and the existing per-request phase totals.
+pub(crate) fn e23_enabled() -> bool {
+    cfg!(feature = "diagnostics") && porto_e23probe::enabled()
+}
+
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn e23_queue_us(_: Stamp) -> u64 { 0 } // porto: E23
+
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn e23_read_us(_: Served) -> u64 { 0 } // porto: E23
+
 #[cfg(not(feature = "diagnostics"))]
 mod off {
     use super::{Phase, Served};
@@ -147,6 +158,16 @@ mod on {
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+    }
+
+    // porto: sample the phases before finished drains this worker's totals.
+    pub(crate) fn e23_queue_us(queued: Stamp) -> u64 {
+        queued.0.elapsed().as_micros() as u64
+    }
+
+    pub(crate) fn e23_read_us(served: Served) -> u64 {
+        let phase = if matches!(served, Served::Stored) { Phase::Store } else { Phase::Read };
+        SPENT.get()[phase as usize] / 1000
     }
 
     fn push(list: &Mutex<Vec<u32>>, us: u128) {
