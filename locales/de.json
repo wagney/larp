@@ -244,7 +244,7 @@
         "porto.about.now": "Wirkt sofort.",
         "porto.amd_only_copy.help": "Kopie im Absturz-Handler dekodieren (AMD)",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",
-        "porto.display_paced.help": "Anzeige-Taktung der Frame-Generierung (V27; Standard ein)",
+        "porto.display_paced.help": "Anzeige-Taktung der Frame-Generierung (V27)",
         "porto.fg_output_cap.help": "Ausgabebegrenzung der Frame-Generierung (V27; Standard ein)",
         "porto.fg_pacing.help": "Taktung der Frame-Erzeugung (Standard ein)",
         "porto.low_room_mb.help": "Platz unter 4 GiB für 32-Bit-Anfragen",

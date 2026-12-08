@@ -241,7 +241,7 @@
         "porto.about.now": "Hemen etkili olur.",
         "porto.amd_only_copy.help": "Çökme işleyicide bir kopyayı çöz (AMD)",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",
-        "porto.display_paced.help": "Kare oluşturma ekran zamanlaması (V27; varsayılan açık)",
+        "porto.display_paced.help": "Kare oluşturma ekran zamanlaması (V27)",
         "porto.fg_output_cap.help": "Kare oluşturma çıkış sınırı (V27; varsayılan açık)",
         "porto.fg_pacing.help": "Kare üretim temposu (varsayılan açık)",
         "porto.low_room_mb.help": "32-bit istekler için 4 GiB altında alan",
