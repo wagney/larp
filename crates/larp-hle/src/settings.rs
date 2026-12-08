@@ -1547,6 +1547,7 @@ mod tests {
                 manager: None,
                 live: false,
                 applied: false,
+                porto: Default::default(), // porto: V29 the Porto rows' values (moesuito-dev/porto#673)
             });
             let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
             let block = copy.as_mut_ptr().cast::<u8>();

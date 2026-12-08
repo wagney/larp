@@ -5622,7 +5622,7 @@ mod tests {
             assert_eq!(host.log_messages(), None, "make_held of {view:?}");
             let mut record = [0u32; 8];
             let handle = record.as_mut_ptr() as u64;
-            assert!(super::super::write_record(handle, view.clone()));
+            assert!(super::super::write_record(handle, &view).is_some());
             for by in [By::Write, By::Draw, By::Drain] {
                 // (It gives the record's view, whatever the slot got.)
                 let read = heap.make_from(index + 8, handle, by, false);

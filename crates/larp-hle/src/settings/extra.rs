@@ -709,6 +709,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            porto: Default::default(), // porto: V29 the Porto rows' values (moesuito-dev/porto#673)
         };
         let kept = |s: &State| menu::value(s, "display_mode");
         alt_enter_switched(&mut s, true);

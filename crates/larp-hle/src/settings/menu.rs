@@ -1769,6 +1769,7 @@ mod dialog_cap_tests {
             manager: None,
             live: false,
             applied: false,
+            porto: Default::default(), // porto: V29 the Porto rows' values (moesuito-dev/porto#673)
         });
     }
 
