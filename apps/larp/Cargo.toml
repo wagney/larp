@@ -22,6 +22,8 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
+# porto: #576's probe says at boot whether it is armed (LARP_576_GUARD_PROBE), moesuito-dev/porto#576.
+porto-guardprobe = { path = "../../crates/porto-guardprobe" }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [features]

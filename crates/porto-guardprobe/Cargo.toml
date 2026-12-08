@@ -1,0 +1,15 @@
+[package]
+name = "porto-guardprobe"
+description = "Porto #576: counters-only probe of the protection the guards find before making title view memory read-only (LARP_576_GUARD_PROBE)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+
+[lints]
+workspace = true

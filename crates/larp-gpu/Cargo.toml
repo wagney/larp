@@ -25,6 +25,8 @@ porto-e21probe = { path = "../porto-e21probe" }
 porto-e22 = { path = "../porto-e22" }
 # porto: V16 texture and streaming stats
 porto-v16 = { path = "../porto-v16" }
+# porto: #576's counters-only probe (LARP_576_GUARD_PROBE), moesuito-dev/porto#576.
+porto-guardprobe = { path = "../porto-guardprobe" }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",

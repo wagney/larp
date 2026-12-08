@@ -21,6 +21,7 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     larp_hle::modules::low_room::hold(); // porto: low room before the host device (larp#3; LARP_LOW_ROOM_MB, off by default)
+    porto_guardprobe::armed(); // porto: #576's probe says at boot whether it is armed (LARP_576_GUARD_PROBE)
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;

@@ -838,6 +838,10 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             g.guarded_at.extend((from..to).map(|b| (b, now)));
         }
     };
+    // porto: #576, measured: the `old` protection above is never read, so a page the title left read-only, no-access or a guard page
+    // porto: would come back read-write when its block is opened. In the street on v1.1.7 (NVIDIA line) no guard was set at all: the
+    // porto: graphics heap is fed (heapfeed), nothing reached here (machine K, 3 runs, moesuito-dev/porto#576#issuecomment-7459714476).
+    porto_guardprobe::before(porto_guardprobe::Site::Run, from * BLOCK, (to - from) * BLOCK, BLOCK, |b| g.alias.contains_key(&(b / BLOCK)) || g.protected.contains(&(b / BLOCK))); // porto: #576's probe (LARP_576_GUARD_PROBE)
     if set(from, to) {
         note(g, from, to);
     } else {
@@ -924,6 +928,7 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
 /// Sets one block's protection; true if it was set.
 fn set_block(block: usize, protection: u32) -> bool {
     use windows_sys::Win32::System::Memory::VirtualProtect;
+    if protection == windows_sys::Win32::System::Memory::PAGE_READONLY { porto_guardprobe::before(porto_guardprobe::Site::Alias, block * BLOCK, BLOCK, BLOCK, |_| false); } // porto: #576's probe (LARP_576_GUARD_PROBE)
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
     crate::vmcalls::timed(
