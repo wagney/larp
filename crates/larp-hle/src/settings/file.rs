@@ -258,43 +258,25 @@ mod tests {
     #[test]
     fn a_porto_row_spelled_as_an_option_is_neither_written_nor_read_as_it() { // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         // larp#100: V23's `[porto] antilag2` and the picture option `antilag2`. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
-        let both = "[picture]
-antilag2 = off
-
-[porto]
-antilag2 = 1
-"; // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let both = "[picture]\nantilag2 = off\n\n[porto]\nantilag2 = 1\n"; // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         let mut file = File::parse(both); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         file.set("antilag2", "on", Page::Picture); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
-        assert_eq!(file.text(), "[picture]
-antilag2 = on
-
-[porto]
-antilag2 = 1
-"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        assert_eq!(file.text(), "[picture]\nantilag2 = on\n\n[porto]\nantilag2 = 1\n"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         // Only the Porto row: the option goes into its own section. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
-        let mut file = File::parse("[picture]
-reflex = on
-
-[porto]
-antilag2 = 1
-"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let mut file = File::parse("[picture]\nreflex = on\n\n[porto]\nantilag2 = 1\n"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         file.set("antilag2", "on", Page::Picture); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
-        assert_eq!(file.text(), "[picture]
-reflex = on
-antilag2 = on
-
-[porto]
-antilag2 = 1
-"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        assert_eq!(file.text(), "[picture]\nreflex = on\nantilag2 = on\n\n[porto]\nantilag2 = 1\n"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         // Read: the Porto row is not the option. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
-        let file = File::parse("[porto]
-antilag2 = 1
-[picture]
-reflex = on
-"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let file = File::parse("[porto]\nantilag2 = 1\n[picture]\nreflex = on\n"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         let options: Vec<(&str, &str)> = file.option_entries().map(|e| (e.key, e.value)).collect(); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         assert_eq!(options, [("reflex", "on")]); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        // Read, both keys present: each reader gets its own. // porto: larp#106 both keys read apart (V23, V29)
+        let both = "[picture]\nantilag2 = off\n[porto]\nantilag2 = 1\n"; // porto: larp#106 both keys read apart (V23, V29)
+        let file = File::parse(both); // porto: larp#106 both keys read apart (V23, V29)
+        let options: Vec<(&str, &str)> = file.option_entries().map(|e| (e.key, e.value)).collect(); // porto: larp#106 both keys read apart (V23, V29)
+        assert_eq!(options, [("antilag2", "off")]); // porto: larp#106 both keys read apart (V23, V29)
+        let porto = porto_menu::parse(both); // porto: larp#106 both keys read apart (V23, V29)
+        assert_eq!(porto.get("antilag2").map(String::as_str), Some("1")); // porto: larp#106 both keys read apart (V23, V29)
     } // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
 
     #[test]

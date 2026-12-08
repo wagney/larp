@@ -858,7 +858,11 @@ pub fn load(path: PathBuf) {
             let Some(value) = values.get(row.key).filter(|v| {
                 // Only a choice the row offers, so a stray line cannot set a
                 // variable to something the switch does not take.
-                row.choices.iter().any(|(c, _)| c == v)
+                let offered = row.choices.iter().any(|(c, _)| c == *v); // porto: V29 larp#106 a stray `[porto]` value is warned, not dropped silently
+                if !offered { // porto: V29 larp#106 e.g. an option's text the old `File::set` wrote there (larp#100)
+                    tracing::warn!("[porto] {} = {v} is not one of the row's choices; ignored; saving the Porto page drops it", row.key); // porto: V29 larp#106 stray `[porto]` value warned
+                } // porto: V29 larp#106 stray `[porto]` value warned
+                offered // porto: V29 larp#106 stray `[porto]` value warned
             }) else {
                 continue;
             };
