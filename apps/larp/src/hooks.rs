@@ -992,7 +992,8 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_hle::m25::announce() && !larp_hle::v31::on() && !larp_tracy::ON { // porto: M25 and V31 probe time the phases too
+    let v31_on = larp_hle::v31::announce(); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+    if !larp_hle::m25::announce() && !v31_on && !larp_tracy::ON { // porto: M25 and V31 probe time the phases too
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
