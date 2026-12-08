@@ -141,7 +141,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
-    larp_gpu::e27::virtual_alloc(!base.is_null(), size, kind, flags, protect); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
+    larp_gpu::e27::virtual_alloc(!base.is_null(), size, kind, flags, protect, crate::runtime::main_image().unwrap_or(0)); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
