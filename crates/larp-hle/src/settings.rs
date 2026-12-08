@@ -771,14 +771,10 @@ pub fn load(path: PathBuf) {
         );
     }
     // porto: V29 single O(n) pass over `[porto]` lines so the entry loop skips them (porto#687).
-    let porto_lines = if porto_menu::on() { porto_menu::porto_section_lines(&text) } else { Default::default() };
-    for e in file.entries() {
+    // porto: larp#100 `option_entries` leaves the `[porto]` section out, the Porto page off or on (it was skipped only when on).
+    for e in file.option_entries() { // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         // Read by `larp run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
-            continue;
-        }
-        // porto: V29 `[porto]` keys belong to `porto_menu` (loaded below, porto#687).
-        if porto_lines.contains(&e.line) {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {

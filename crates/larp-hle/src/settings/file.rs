@@ -73,16 +73,26 @@ impl File {
         })
     }
 
+    /// The entries outside the `[porto]` section: the ones that may be // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+    /// options. The Porto rows' keys are their own, even where one is // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+    /// spelled as an option's (`antilag2`), and the Porto page off or on. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+    pub(super) fn option_entries(&self) -> impl Iterator<Item = Entry<'_>> { // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let porto = porto_menu::porto_section_lines(&self.text()); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        self.entries().filter(move |e| !porto.contains(&e.line)) // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+    } // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+
     /// `key = value` in place of the key's last line; a key the file does
     /// not have goes at the end of its section, a section it does not have
     /// at the end of the file. The replaced line's inline comment stays
     /// after the new value.
+    /// A line in the `[porto]` section is never the key's: the Porto rows' // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+    /// keys are their own, even where one is spelled as an option's. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
         let line = format!("{key} = {value}");
-        if let Some(i) = self
-            .lines
-            .iter()
-            .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
+        let porto = porto_menu::porto_section_lines(&self.text()); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        if let Some(i) = (0..self.lines.len()) // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+            .rev() // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+            .find(|&i| !porto.contains(&(i + 1)) && entry(&self.lines[i]).is_some_and(|(k, _)| k == key)) // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         {
             self.lines[i] = match inline_comment(&self.lines[i]) {
                 Some(comment) => format!("{line} {comment}"),
@@ -244,6 +254,48 @@ mod tests {
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
         assert_eq!(commented.strays().count(), 0);
     }
+
+    #[test]
+    fn a_porto_row_spelled_as_an_option_is_neither_written_nor_read_as_it() { // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        // larp#100: V23's `[porto] antilag2` and the picture option `antilag2`. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let both = "[picture]
+antilag2 = off
+
+[porto]
+antilag2 = 1
+"; // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let mut file = File::parse(both); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        file.set("antilag2", "on", Page::Picture); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        assert_eq!(file.text(), "[picture]
+antilag2 = on
+
+[porto]
+antilag2 = 1
+"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        // Only the Porto row: the option goes into its own section. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let mut file = File::parse("[picture]
+reflex = on
+
+[porto]
+antilag2 = 1
+"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        file.set("antilag2", "on", Page::Picture); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        assert_eq!(file.text(), "[picture]
+reflex = on
+antilag2 = on
+
+[porto]
+antilag2 = 1
+"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        // Read: the Porto row is not the option. // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let file = File::parse("[porto]
+antilag2 = 1
+[picture]
+reflex = on
+"); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        let options: Vec<(&str, &str)> = file.option_entries().map(|e| (e.key, e.value)).collect(); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+        assert_eq!(options, [("reflex", "on")]); // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
+    } // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
 
     #[test]
     fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
