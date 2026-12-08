@@ -39,6 +39,7 @@ pub mod mapmouse;
 pub mod settings;
 pub mod vehicle;
 pub mod v25; // porto: V25's probe (LARP_V25_PROBE), moesuito-dev/porto#658.
+pub mod e26; // porto: E26's settings dump (LARP_E26_DUMP), moesuito-dev/porto#691.
 pub mod v21d; // porto: V21d's probe hook (LARP_V21D_PROBE), moesuito-dev/porto#621.
 
 pub use host::HostPolicy;

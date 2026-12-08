@@ -141,6 +141,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+pub mod e26targets; // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
 pub mod v21c; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
 pub mod v21c_direct; // porto: V21c's direct compute recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
 pub mod v21c_reader; // porto: V21c's context reader (the stop rule's head), porto#616.

@@ -1090,6 +1090,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
+    larp_hle::e26::frame_begins(); // porto: E26 (LARP_E26_DUMP; off, one OnceLock read)
     original(token)
 }
 
@@ -1745,6 +1746,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &larp_game::hooks::UpscalerMode) -
 extern "system" fn reset_sizes() {
     larp_hle::dlss::resetting();
     crate::hud_virtual::resetting();
+    larp_hle::e26::reset(); // porto: E26 (LARP_E26_DUMP; off, one OnceLock read)
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "system" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
@@ -2045,7 +2047,10 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    let applied = original(manager, settings, flag); // porto: E26, the block is dumped once the title has applied it
+    // SAFETY: the same block, just applied, on this thread. // porto: E26
+    unsafe { larp_hle::e26::applied(settings as *const u8) }; // porto: E26 (LARP_E26_DUMP; off, one OnceLock read)
+    applied // porto: E26
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics

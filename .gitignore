@@ -1,3 +1,5 @@
 /target
 **/*.rs.bk
 
+# porto: E26, the settings dump's default file (LARP_E26_DUMP=1), moesuito-dev/porto#691.
+e26-settings*.txt

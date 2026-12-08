@@ -99,6 +99,20 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
+    /// The description as E26's census counts it. // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
+    pub(crate) fn e26(&self) -> crate::e26targets::Target { // porto: E26
+        crate::e26targets::Target { // porto: E26
+            dimension: self.dimension, // porto: E26
+            width: self.width, // porto: E26
+            height: self.height, // porto: E26
+            depth_or_array: self.depth_or_array_size, // porto: E26
+            mips: self.mip_levels, // porto: E26
+            format: self.format, // porto: E26
+            samples: self.sample_count, // porto: E26
+            flags: self.flags, // porto: E26
+        } // porto: E26
+    } // porto: E26
+
     /// Diagnostics: width, height, depth or slices, levels and format.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn brief(&self) -> (u64, u32, u32, u32, u32) {
@@ -2573,6 +2587,8 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // SAFETY: the title's description, or null (skipped). // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
+    if let Some(d) = unsafe { desc.as_ref() } { crate::e26targets::note(d.e26()); } // porto: E26
     committed(heap, heap_flags, desc, crate::barriers::state_layout(state), clear, &[], iid, out)
 }
 
@@ -2647,6 +2663,8 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // SAFETY: the title's description, or null (skipped). // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
+    if let Some(d) = unsafe { desc.as_ref() } { crate::e26targets::note(d.e26()); } // porto: E26
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2688,6 +2706,8 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
+    // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691: the title's calls only (larp's own pass a null `this`).
+    if !this.is_null() { crate::e26targets::note(desc.e26()); } // porto: E26
     if crate::mips::is_handle(address) {
         return at_handle(address, desc, layout, clear, iid, out);
     }
@@ -3293,6 +3313,7 @@ pub(crate) extern "system" fn create_placed(
         );
         return E_INVALIDARG;
     }
+    crate::e26targets::note(desc.e26()); // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
     let made = hand_out_resource(
