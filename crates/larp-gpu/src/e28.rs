@@ -420,6 +420,7 @@ fn with_state<R>(f: impl FnOnce(&mut WindowState) -> R) -> R {
 /// Called once per presented frame (`host.rs::presented`); closes and logs one
 /// consistent window snapshot every [`WINDOW_SECS`] seconds.
 pub(crate) fn end_frame() {
+    crate::e29::end_frame(); // porto: E29 (LARP_E29_CENSUS, off), moesuito-dev/porto#717.
     if !on() {
         return;
     }
