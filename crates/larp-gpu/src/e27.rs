@@ -312,6 +312,170 @@ fn arena_line(at: &str) -> String {
     )
 }
 
+/// Reservations this large or larger get their placed resources logged.
+const PLACED_MIB: usize = 1024;
+/// At most this many placed-resource lines per reservation.
+const MAX_PLACED_LINES: u64 = 40;
+/// At most this many display-or-4K target lines per run.
+const MAX_COMMITTED_LINES: u64 = 100;
+static COMMITTED_LINES: AtomicU64 = AtomicU64::new(0);
+/// Kinds of placed resource the summary names per reservation, most bytes first.
+const PLACED_KINDS: usize = 12;
+/// One large reservation's placements: by description, count and bytes.
+struct Placed {
+    base: usize,
+    len: usize,
+    count: u64,
+    bytes: u64,
+    /// The highest end offset placed (`at - base + bytes`): with `bytes`,
+    /// tells a set that fills the reservation from one that re-uses it.
+    end: u64,
+    kinds: std::collections::BTreeMap<String, (u64, u64)>,
+}
+static PLACED: Mutex<Vec<Placed>> = Mutex::new(Vec::new());
+/// `D3D12_HEAP_FLAG_ALLOW_DISPLAY`: the console's display surfaces
+/// (porto-re#13, the kit's presentation model).
+const ALLOW_DISPLAY: u32 = 0x8;
+
+/// The title placed a resource at `address` (the console's
+/// `CreatePlacedResourceX`), of `bytes` by larp's footprint. Inside a
+/// reservation of [`PLACED_MIB`] MiB or more it is counted for that
+/// reservation, and logged with its offset in it, so the late reservation's
+/// set is named by its members (porto-re#13, the kit's page-mapping recipe).
+pub(crate) fn placed(address: u64, t: &crate::e26targets::Target, bytes: u64) {
+    if !on() {
+        return;
+    }
+    let at = address as usize;
+    let Some((base, len)) = crate::regions::title_reservations()
+        .into_iter()
+        .filter(|&(b, l)| b <= at && at - b < l)
+        .min_by_key(|&(_, l)| l)
+    else {
+        return;
+    };
+    if len < PLACED_MIB << 20 {
+        return;
+    }
+    let kind = described(t);
+    let line = {
+        let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        let at_index = match placed.iter().position(|p| p.base == base) {
+            Some(i) => i,
+            None => {
+                placed.push(Placed {
+                    base,
+                    len,
+                    count: 0,
+                    bytes: 0,
+                    end: 0,
+                    kinds: Default::default(),
+                });
+                placed.len() - 1
+            }
+        };
+        let p = &mut placed[at_index];
+        p.count += 1;
+        p.bytes += bytes;
+        p.end = p.end.max((at - base) as u64 + bytes);
+        let k = p.kinds.entry(kind.clone()).or_default();
+        k.0 += 1;
+        k.1 += bytes;
+        p.count <= MAX_PLACED_LINES
+    };
+    if line {
+        tracing::info!(
+            "E27 placed: in the {:.1} MiB reservation at +{:#x}: {}, {:.2} MiB at frame {}",
+            len as f64 / MIB as f64,
+            at - base,
+            kind,
+            bytes as f64 / MIB as f64,
+            crate::queue::presented()
+        );
+    }
+}
+
+/// The title made a resource with `heap_flags`, of `bytes`, by `how`:
+/// committed, or placed in one of its heaps (the heap's flags). A display
+/// surface (`ALLOW_DISPLAY`) or a target of 3840x2160 or more gets a line,
+/// so the display pool and E26's 4K targets are named (porto-re#13). Each
+/// line is a creation; releases are not counted.
+pub(crate) fn committed(heap_flags: u32, t: &crate::e26targets::Target, bytes: u64, how: &str) {
+    if !on() {
+        return;
+    }
+    let for_display = heap_flags & ALLOW_DISPLAY != 0;
+    if !for_display && !(t.width >= 3840 && t.height >= 2160) {
+        return;
+    }
+    if COMMITTED_LINES.fetch_add(1, Relaxed) < MAX_COMMITTED_LINES {
+        tracing::info!(
+            "E27 committed: {how}, heap flags {heap_flags:#x} (display {for_display}): {}, {:.2} MiB at frame {}, console {}",
+            described(t),
+            bytes as f64 / MIB as f64,
+            crate::queue::presented(),
+            crate::console::current().name()
+        );
+    }
+}
+
+/// A resource's description in words: dimension, size, levels, format, flags.
+fn described(t: &crate::e26targets::Target) -> String {
+    format!(
+        "dimension {} {}x{}x{} mips {} format {} samples {} flags {:#x}",
+        t.dimension, t.width, t.height, t.depth_or_array, t.mips, t.format, t.samples, t.flags
+    )
+}
+
+/// At the second summary: every kind placed in a reservation its resources
+/// fill, one line each, so the set's members can be set side by side on S
+/// and X. Fill: the highest end is 90 % or more of the length, and the sum
+/// is no more than that end (a reservation placed in more than once sums
+/// past it, and is left out).
+fn placed_kinds_lines() {
+    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    for p in placed.iter().filter(|p| p.end * 10 >= p.len as u64 * 9 && p.bytes <= p.end) {
+        for (kind, &(n, bytes)) in &p.kinds {
+            tracing::info!(
+                "E27 placed kind: {:.1} MiB reservation, console {}: {n} x [{kind}] {:.2} MiB",
+                p.len as f64 / MIB as f64,
+                crate::console::current().name(),
+                bytes as f64 / MIB as f64
+            );
+        }
+    }
+}
+
+/// The placements per large reservation, for the summary.
+fn placed_summary() -> String {
+    let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    if placed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = placed
+        .iter()
+        .map(|p| {
+            let mut kinds: Vec<(&String, &(u64, u64))> = p.kinds.iter().collect();
+            kinds.sort_by_key(|k| std::cmp::Reverse(k.1.1));
+            let top: Vec<String> = kinds
+                .iter()
+                .take(PLACED_KINDS)
+                .map(|(k, (n, b))| format!("{n} x [{k}] {:.1} MiB", *b as f64 / MIB as f64))
+                .collect();
+            format!(
+                "{:.1} MiB reservation: {} resources {:.1} MiB, highest end {:.1} MiB ({} kinds; most bytes: {})",
+                p.len as f64 / MIB as f64,
+                p.count,
+                p.bytes as f64 / MIB as f64,
+                p.end as f64 / MIB as f64,
+                p.kinds.len(),
+                top.join(" | ")
+            )
+        })
+        .collect();
+    format!("; placed in large reservations: {}", parts.join(", "))
+}
+
 /// A Present: the first, and the first from [`SUMMARY_FRAME`] on, log a summary.
 pub(crate) fn presented() {
     if !on() {
@@ -327,6 +491,7 @@ pub(crate) fn presented() {
         SECOND.call_once(|| {
             tracing::info!("{}", summary("frame"));
             tracing::info!("{}", arena_line("frame"));
+            placed_kinds_lines();
         });
     }
 }
@@ -348,6 +513,7 @@ fn summary(at: &str) -> String {
             LARGE_BYTES[s].load(Relaxed) as f64 / MIB as f64,
         ));
     }
+    out.push_str(&placed_summary());
     let sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     out.push_str("; largest:");
     for (s, bytes) in sizes.iter().take(10) {

@@ -2589,6 +2589,8 @@ pub(crate) extern "system" fn create_committed(
 ) -> HRESULT {
     // SAFETY: the title's description, or null (skipped). // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
     if let Some(d) = unsafe { desc.as_ref() } { crate::e26targets::note(d.e26()); } // porto: E26
+    // SAFETY: the title's description, or null (skipped). // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
+    if crate::e27::on() && let Some(d) = unsafe { desc.as_ref() } { crate::e27::committed(heap_flags, &d.e26(), footprint(d).map_or(0, |f| f.size), "committed"); } // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     committed(heap, heap_flags, desc, crate::barriers::state_layout(state), clear, &[], iid, out)
 }
 
@@ -2665,6 +2667,8 @@ pub(crate) extern "system" fn create_committed3(
 ) -> HRESULT {
     // SAFETY: the title's description, or null (skipped). // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
     if let Some(d) = unsafe { desc.as_ref() } { crate::e26targets::note(d.e26()); } // porto: E26
+    // SAFETY: the title's description, or null (skipped). // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
+    if crate::e27::on() && let Some(d) = unsafe { desc.as_ref() } { crate::e27::committed(heap_flags, &d.e26(), footprint(d).map_or(0, |f| f.size), "committed"); } // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2708,6 +2712,7 @@ pub(crate) extern "system" fn create_at_address(
     }
     // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691: the title's calls only (larp's own pass a null `this`).
     if !this.is_null() { crate::e26targets::note(desc.e26()); } // porto: E26
+    if !this.is_null() && crate::e27::on() { crate::e27::placed(address, &desc.e26(), footprint(&desc).map_or(0, |f| f.size)); } // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     if crate::mips::is_handle(address) {
         return at_handle(address, desc, layout, clear, iid, out);
     }
@@ -3314,6 +3319,7 @@ pub(crate) extern "system" fn create_placed(
         return E_INVALIDARG;
     }
     crate::e26targets::note(desc.e26()); // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
+    if crate::e27::on() { crate::e27::committed(h.desc.flags, &desc.e26(), footprint(&desc).map_or(0, |f| f.size), "heap"); } // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
     let made = hand_out_resource(
