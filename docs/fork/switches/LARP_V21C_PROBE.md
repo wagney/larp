@@ -9,6 +9,8 @@
 
 Counters only: the shape of the title's compute passes and the calls per frame (`crates/larp-gpu/src/v21c.rs`, the reader in `crates/larp-gpu/src/v21c_reader.rs`); it changes no drawn output.
 
+**Set `LARP_V21C_PASS=0` when probing.** `LARP_V21C_PASS` is `direct` by default (#78): with the pass on, the recorder takes the V5 call and skips the title's `gfx_dispatch`, so `at_dispatch` never sees the dispatch the probe observes and the shape stays unmeasured.
+
 - **Call site:** it arms the call site at title+0x1469811 (the `call` to `gfx_dispatch`, where the compute dispatch V5 is recorded), only when the bytes around that call match. The hook counts every call through that site in `site_calls`, and the calls with dispatch groups [1,1,1] in `calls` (all groups go into `site_calls`); then it calls the title's `gfx_dispatch` unchanged. The two counters are swapped under separate locks, so they can differ by a few per window; this is accepted.
 - **Shape:** comes from `at_dispatch` (called from `State::dispatch` in `draw.rs`, observing the dispatch). The `constants` and `uav_texture` fields of the shape are not read yet and stay 0 / false.
 - **Head reader:** the context head is read before the original runs. The window records `reader_measured` on a successful read and counts named reader failures (`reader_failures=`, by check name, including `ProgramKind` for the program kind word at `+0x50`).

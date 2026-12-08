@@ -253,7 +253,7 @@
         "porto.mb.512": "512 Mo",
         "porto.off": "désactivé",
         "porto.on": "activé",
-        "porto.page_about.porto": "Les propres commutateurs du fork. Désactivés par défaut, et une variable définie avant le démarrage l'emporte.",
+        "porto.page_about.porto": "Les propres commutateurs du fork. Chacun peut être désactivé, et une variable définie avant le démarrage l'emporte.",
         "porto.section.porto": "Porto",
         "porto.v21c_pass.help": "Enregistrement natif de la première passe de calcul (V21c ; activé par défaut)",
         "porto.zlib_cache.help": "Cache zlib décompressé (activé par défaut ; ~11 Go sur disque)",

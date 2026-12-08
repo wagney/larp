@@ -4,7 +4,7 @@
 - **Task:** V22 (moesuito-dev/porto#629)
 - **Owner:** @moesuito (the orchestrator's account)
 - **PR:** #9, (this PR: default on)
-- **Expires:** none (promoted to default on after the machine A A/B of 2026-12-08)
+- **Expires:** 2027-01-08 (promoted to on by default on 2026-12-08; the date its off path is reviewed for removal)
 - **Menu:** yes (next start)
 
 Frame generation pacing: the first generated frame is shown by larp's pacer a step after the last rendered one (held a quarter step at most), not at the title's present; the interval is the mean of the last nine arrivals without hitches; the pacer spins the last 2 ms. Code in `crates/porto-fgpace`.

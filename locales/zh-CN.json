@@ -253,7 +253,7 @@
         "porto.mb.512": "512 MB",
         "porto.off": "关",
         "porto.on": "开",
-        "porto.page_about.porto": "分支自带的开关。默认关闭，启动前设置的变量优先。",
+        "porto.page_about.porto": "分支自带的开关。每个都可以关闭，启动前设置的变量优先。",
         "porto.section.porto": "Porto",
         "porto.v21c_pass.help": "原生录制第一个计算通道（V21c；默认开启）",
         "porto.zlib_cache.help": "已解压 zlib 缓存（默认开启；约占 11 GB 磁盘）",

@@ -4,7 +4,7 @@
 - **Task:** V21c (moesuito-dev/porto#616)
 - **Owner:** @NiceFeatures
 - **PR:** #49, #65 (the real `lost` counter), (this PR: default `direct`)
-- **Expires:** none (promoted to default on after the machine A A/B of 2026-12-08)
+- **Expires:** 2027-01-08 (promoted to on by default on 2026-12-08; the date its off path is reviewed for removal)
 - **Menu:** yes (next start; `direct` or off, `time` stays environment-only)
 
 Records the admitted V21c compute pass (`title+0x1469811`, `gfx_dispatch` with groups `[1, 1, 1]`) directly onto larp's `HostList` and `draw::State` (`crates/larp-gpu/src/v21c_direct.rs`, context reader in `crates/larp-gpu/src/v21c_reader.rs`, call-site hook in `apps/larp/src/v21c_hook.rs`).

@@ -200,7 +200,7 @@
         "look.section.porto": "Porto",
         "menu.page.porto": "Porto",
         "porto.section.porto": "Porto",
-        "porto.page_about.porto": "As switches do fork. Desligadas por padrão, e uma variável definida antes de iniciar vence.",
+        "porto.page_about.porto": "As switches do fork. Cada uma pode ser desligada, e uma variável definida antes de iniciar vence.",
         "porto.off": "desligado",
         "porto.on": "ligado",
         "porto.mb.512": "512 MB",

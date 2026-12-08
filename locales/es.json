@@ -251,7 +251,7 @@
         "porto.mb.512": "512 MB",
         "porto.off": "desactivado",
         "porto.on": "activado",
-        "porto.page_about.porto": "Los interruptores propios del fork. Desactivados por defecto, y una variable ajustada antes de iniciar tiene prioridad.",
+        "porto.page_about.porto": "Los interruptores propios del fork. Cada uno se puede desactivar, y una variable ajustada antes de iniciar tiene prioridad.",
         "porto.section.porto": "Porto",
         "porto.v21c_pass.help": "Grabación nativa del primer pase de cómputo (V21c; activado por defecto)",
         "porto.zlib_cache.help": "Caché de zlib decodificado (activado por defecto; ~11 GB en disco)",

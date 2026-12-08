@@ -249,7 +249,7 @@
         "porto.mb.512": "512 MB",
         "porto.off": "wył.",
         "porto.on": "wł.",
-        "porto.page_about.porto": "Własne przełączniki forka. Domyślnie wyłączone, a zmienna ustawiona przed startem ma pierwszeństwo.",
+        "porto.page_about.porto": "Własne przełączniki forka. Każdy można wyłączyć, a zmienna ustawiona przed startem ma pierwszeństwo.",
         "porto.section.porto": "Porto",
         "porto.v21c_pass.help": "Natywny zapis pierwszego przebiegu obliczeniowego (V21c; domyślnie wł.)",
         "porto.zlib_cache.help": "Pamięć podręczna zlib (domyślnie wł.; ~11 GB na dysku)",

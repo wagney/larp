@@ -253,7 +253,7 @@
         "porto.mb.512": "512 MB",
         "porto.off": "aus",
         "porto.on": "an",
-        "porto.page_about.porto": "Die eigenen Schalter des Forks. Standardmäßig aus, und eine vor dem Start gesetzte Variable gewinnt.",
+        "porto.page_about.porto": "Die eigenen Schalter des Forks. Jeder lässt sich ausschalten, und eine vor dem Start gesetzte Variable gewinnt.",
         "porto.section.porto": "Porto",
         "porto.v21c_pass.help": "Native Aufzeichnung des ersten Compute-Durchgangs (V21c; Standard ein)",
         "porto.zlib_cache.help": "Cache für entpacktes zlib (Standard ein; ~11 GB auf Datenträger)",

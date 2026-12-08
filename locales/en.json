@@ -201,7 +201,7 @@
         "look.section.porto": "Porto",
         "menu.page.porto": "Porto",
         "porto.section.porto": "Porto",
-        "porto.page_about.porto": "The fork's own switches. Off by default, and a variable set before the start wins.",
+        "porto.page_about.porto": "The fork's own switches. Each can be turned off, and a variable set before the start wins.",
         "porto.off": "off",
         "porto.on": "on",
         "porto.mb.512": "512 MB",

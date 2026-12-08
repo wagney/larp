@@ -4,7 +4,7 @@
 - **Task:** V27 (moesuito-dev/porto#671)
 - **Owner:** @telleszin (building on `attempt/v27-fg-present` by orchestrator)
 - **PR:** #47, (this PR: default on)
-- **Expires:** none (promoted to default on after the machine A A/B of 2026-12-08)
+- **Expires:** 2027-01-08 (promoted to on by default on 2026-12-08; the date its off path is reviewed for removal)
 - **Menu:** yes (next start)
 
 Frame generation output cap: when frame generation is active, caps the title's base rate at `frame_rate / pictures_per_frame` so every generated picture is due before the next frame arrives, and with `LARP_V22_FG_PACING` on subtracts V22's hold from the pacer's anchor-wait budget (`shift_budget`). GPU-completion display spacing is separately gated behind `LARP_V27_DISPLAY_PACED=1` so the base cap + V22 schedule arm can be measured independently from the display-spacing hold. Code in `crates/porto-fgpace` and `crates/larp-gpu/src/{frame.rs,dlssfg.rs}`.
