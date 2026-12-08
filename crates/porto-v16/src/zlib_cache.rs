@@ -24,7 +24,8 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"VZLR");
 /// `magic` (4) + `path_len` (4) + `key` (48).
 const RECORD_HEAD: usize = 4 + 4 + KEY_LEN;
 const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+/// 32 by the maintainer's decision, 2026-12-08 (was 256); `LARP_DSTORAGE_CACHE_GB` overrides.
+const DEFAULT_CAP_GB: u64 = 32;
 const BATCH_ENTRIES: usize = 64;
 const BATCH_BYTES: usize = 4 << 20;
 
