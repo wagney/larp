@@ -211,6 +211,13 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
+    // porto: E27 logs the budgets the title set, before any change (moesuito-dev/porto#694).
+    if crate::e27::on() { // porto: E27
+        let t = title(); // porto: E27
+        // SAFETY: the title's pool and ten category budgets, eight bytes each, in its mapped image (read only). // porto: E27
+        let (pool, cats) = unsafe { ((t.budget as *const u64).read_volatile(), core::array::from_fn::<u64, CATEGORIES, _>(|i| ((t.categories + i * 8) as *const u64).read_volatile())) }; // porto: E27
+        crate::e27::stream_budgets(pool, &cats); // porto: E27
+    } // porto: E27
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());

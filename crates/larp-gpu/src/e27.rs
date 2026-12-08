@@ -144,6 +144,23 @@ pub fn heap_alloc(size: usize, attributes: u64) {
     );
 }
 
+/// The title's streaming budgets as its graphics init set them, read at the
+/// pager's init before larp changes any: the pool's and the ten categories'.
+pub(crate) fn stream_budgets(pool: u64, categories: &[u64]) {
+    if !on() {
+        return;
+    }
+    let mb = |b: u64| b as f64 / MIB as f64;
+    let cats: Vec<String> = categories.iter().map(|&c| format!("{:.1}", mb(c))).collect();
+    tracing::info!(
+        "E27 stream budgets: console {}, pool {:.1} MiB, categories {} MiB (sum {:.1})",
+        crate::console::current().name(),
+        mb(pool),
+        cats.join(", "),
+        mb(categories.iter().sum())
+    );
+}
+
 /// A Present: the first, and the first from [`SUMMARY_FRAME`] on, log a summary.
 pub(crate) fn presented() {
     if !on() {
