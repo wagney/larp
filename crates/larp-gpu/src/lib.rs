@@ -143,6 +143,7 @@ pub mod wcheap;
 pub mod wcdemand;
 pub mod e25; // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
 pub mod e26targets; // porto: E26 targets census (LARP_E26_DUMP), moesuito-dev/porto#691.
+pub mod e27; // porto: E27's memory-request probe (LARP_E27_PROBE), moesuito-dev/porto#694.
 pub mod v21c; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
 pub mod v21c_direct; // porto: V21c's direct compute recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
 pub mod v21c_reader; // porto: V21c's context reader (the stop rule's head), porto#616.

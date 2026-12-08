@@ -15161,6 +15161,7 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::v21c::end_frame(); // porto: V21c probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
     crate::e25::end_frame(); // porto: E25 probe (LARP_E25_PROBE), moesuito-dev/porto#679.
+    crate::e27::presented(); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;

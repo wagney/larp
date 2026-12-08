@@ -141,6 +141,7 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    larp_gpu::e27::virtual_alloc(!base.is_null(), size, kind, flags, protect); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -424,6 +425,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    larp_gpu::e27::heap_alloc(size, attributes); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -768,6 +770,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
+    larp_gpu::e27::physical_pages(n, PAGE, flags); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
