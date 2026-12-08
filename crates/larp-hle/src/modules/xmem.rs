@@ -425,7 +425,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
-    larp_gpu::e27::heap_alloc(size, attributes); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
+    larp_gpu::e27::heap_alloc(size, attributes, crate::runtime::main_image().unwrap_or(0)); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };

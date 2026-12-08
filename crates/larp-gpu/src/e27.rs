@@ -133,16 +133,60 @@ pub fn physical_pages(pages: usize, page: usize, flags: u64) {
 }
 
 /// The title's heap allocation of `size` bytes went to the host heap.
-pub fn heap_alloc(size: usize, attributes: u64) {
+/// `image` is the title's image base (0 if unknown): a request with a line
+/// of its own also names the first title frames on the stack, as RVAs, so
+/// the static read can find who sized it.
+pub fn heap_alloc(size: usize, attributes: u64, image: usize) {
     if !on() {
         return;
     }
+    let callers = if (size as u64) >= LINE_MIB * MIB {
+        title_callers(image)
+    } else {
+        String::new()
+    };
     note(
         Source::Heap,
         size as u64,
-        format_args!("attributes={attributes:#x}"),
+        format_args!("attributes={attributes:#x}{callers}"),
     );
 }
+
+/// Up to [`CALLERS`] return addresses on this thread's stack that lie in the
+/// title's image, as ` callers=+0x…,+0x…`; empty if none or `image` is 0.
+fn title_callers(image: usize) -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    if image == 0 {
+        return String::new();
+    }
+    let mut frames = [std::ptr::null_mut(); 24];
+    // SAFETY: room for `frames.len()` frames.
+    let n = unsafe {
+        RtlCaptureStackBackTrace(
+            1,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    } as usize;
+    let rvas: Vec<String> = frames[..n.min(frames.len())]
+        .iter()
+        .map(|&f| f as usize)
+        .filter(|&a| a >= image && a - image < IMAGE_SPAN)
+        .take(CALLERS)
+        .map(|a| format!("+{:#x}", a - image))
+        .collect();
+    if rvas.is_empty() {
+        String::new()
+    } else {
+        format!(" callers={}", rvas.join(","))
+    }
+}
+
+/// How many title frames a heap line names.
+const CALLERS: usize = 4;
+/// The span above the image base taken as the title's image.
+const IMAGE_SPAN: usize = 0x1000_0000;
 
 /// The title's streaming budgets as its graphics init set them, read at the
 /// pager's init before larp changes any: the pool's and the ten categories'.
@@ -151,7 +195,10 @@ pub(crate) fn stream_budgets(pool: u64, categories: &[u64]) {
         return;
     }
     let mb = |b: u64| b as f64 / MIB as f64;
-    let cats: Vec<String> = categories.iter().map(|&c| format!("{:.1}", mb(c))).collect();
+    let cats: Vec<String> = categories
+        .iter()
+        .map(|&c| format!("{:.1}", mb(c)))
+        .collect();
     tracing::info!(
         "E27 stream budgets: console {}, pool {:.1} MiB, categories {} MiB (sum {:.1})",
         crate::console::current().name(),
