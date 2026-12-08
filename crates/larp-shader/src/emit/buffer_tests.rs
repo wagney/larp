@@ -112,7 +112,6 @@ fn normalized_quotients_are_nearest_for_every_code() {
 
 #[cfg(windows)]
 mod gpu {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
@@ -379,9 +378,9 @@ mod gpu {
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                super::super::host::create_device(Some(&adapter), &mut device).map_err(err)?; // porto: fix-test-agility (LARP_TEST_AGILITY).
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                super::super::host::create_device(None, &mut device).map_err(err)?; // porto: fix-test-agility (LARP_TEST_AGILITY).
                 if let Some(made) = &device
                     && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
                     && let Ok(desc) = adapter.GetDesc1()

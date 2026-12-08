@@ -21,6 +21,52 @@ pub struct Host {
 #[cfg(test)]
 pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// porto: begin fix-test-agility (LARP_TEST_AGILITY), test devices on an Agility SDK runtime.
+/// The device on `adapter` (the default adapter with `None`), at feature
+/// level 12_0. With `LARP_TEST_AGILITY=<dir>` it is made by the Agility SDK
+/// runtime in `<dir>` (a `D3D12Core.dll` there, at the version it carries),
+/// through a device factory: Windows 10's own runtime reports SM 6.5 at most
+/// even on cards with SM 6.6, and a test program cannot export the version
+/// as `larp.exe` does. Unset, or no Agility runtime there: Windows' own.
+/// Outside tests (larp.exe's `translate`) the switch is not read: always
+/// Windows' own runtime.
+pub(crate) fn create_device(
+    adapter: Option<&IDXGIAdapter>,
+    device: &mut Option<ID3D12Device>,
+) -> windows::core::Result<()> {
+    let adapter: Option<windows::core::IUnknown> = adapter.map(|a| a.cast()).transpose()?;
+    let adapter = adapter.as_ref();
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("LARP_TEST_AGILITY").filter(|d| !d.is_empty()) {
+        let dir = std::path::PathBuf::from(dir);
+        let version = std::fs::read(dir.join("D3D12Core.dll")).ok().and_then(|dll| agility_version(&dll));
+        let path = CString::new(format!("{}\\", dir.display().to_string().trim_end_matches('\\'))).ok();
+        if let (Some(version), Some(path)) = (version, path) {
+            // SAFETY: plain D3D12 calls with valid out pointers; `path` outlives them.
+            unsafe {
+                let mut config: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config)?;
+                let config = config.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
+                let factory: ID3D12DeviceFactory = config.CreateDeviceFactory(version, PCSTR(path.as_ptr().cast()))?;
+                return factory.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, device);
+            }
+        }
+        eprintln!("LARP_TEST_AGILITY: no Agility SDK D3D12Core.dll in {}; Windows' own runtime", dir.display());
+    }
+    // SAFETY: a plain D3D12 call with a valid out pointer.
+    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, device) }
+}
+
+/// The Agility SDK version of a `D3D12Core.dll` (file version `1.<sdk>.…`),
+/// from its `VS_FIXEDFILEINFO` (as `apps/larp/src/agility.rs` reads it).
+#[cfg(test)]
+fn agility_version(dll: &[u8]) -> Option<u32> {
+    let at = dll.windows(4).position(|w| w == 0xFEEF_04BD_u32.to_le_bytes())?;
+    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    (most >> 16 == 1 && most & 0xffff >= 600).then_some(most & 0xffff)
+}
+// porto: end fix-test-agility (LARP_TEST_AGILITY).
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -87,9 +133,9 @@ impl Host {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                create_device(Some(&adapter), &mut device).map_err(err)?; // porto: fix-test-agility (LARP_TEST_AGILITY).
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                create_device(None, &mut device).map_err(err)?; // porto: fix-test-agility (LARP_TEST_AGILITY).
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.
