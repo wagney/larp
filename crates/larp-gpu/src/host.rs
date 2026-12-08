@@ -2567,6 +2567,7 @@ pub(crate) struct HostList {
     /// submitted.
     /// // porto: V21c lost counter (moesuito-dev/porto#616).
     pub(crate) v21c_dispatches: crate::v21c_direct::Dispatches,
+    pub(crate) v21d_draws: crate::v21d_direct::Draws, // porto: V21d lost counter (LARP_V21D_PASS), moesuito-dev/porto#621.
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -2595,6 +2596,7 @@ impl Drop for HostList {
         // but never submitted. Idempotent with `clear` (which resets first).
         // porto: V21c lost counter (moesuito-dev/porto#616).
         self.v21c_dispatches.take_and_report();
+        self.v21d_draws.take_and_report(); // porto: V21d lost counter (LARP_V21D_PASS), moesuito-dev/porto#621.
     }
 }
 
@@ -7079,6 +7081,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 v21c_dispatches: crate::v21c_direct::Dispatches::new(),
+                v21d_draws: crate::v21d_direct::Draws::new(), // porto: V21d lost counter (LARP_V21D_PASS), moesuito-dev/porto#621.
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -11171,6 +11174,7 @@ impl HostList {
         // nothing and resets the account for the next recording.
         // porto: V21c lost counter (moesuito-dev/porto#616).
         self.v21c_dispatches.take_and_report();
+        self.v21d_draws.take_and_report(); // porto: V21d lost counter (LARP_V21D_PASS), moesuito-dev/porto#621.
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -12300,6 +12304,7 @@ impl HostList {
     // porto: V21c lost counter (moesuito-dev/porto#616).
     pub(crate) fn submit_v21c_dispatches(&self) {
         self.v21c_dispatches.submit();
+        self.v21d_draws.submit(); // porto: V21d lost counter (LARP_V21D_PASS), moesuito-dev/porto#621.
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each

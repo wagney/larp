@@ -546,6 +546,7 @@ pub(crate) struct State {
     /// sample of the switches stands for the bind inside it.
     mode_pinned: bool,
     v21c_held: crate::v21c_direct::Held, // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
+    v21d_held: crate::v21d_direct::Held, // porto: V21d recorder (LARP_V21D_PASS), moesuito-dev/porto#621.
 }
 
 /// A block of one host list's scratch memory that [`State::place`] packs
@@ -943,6 +944,7 @@ impl State {
         // The staged slots its lists named may be given back.
         self.live.end();
         self.v21c_held.done(); // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
+        self.v21d_held.done(); // porto: V21d recorder (LARP_V21D_PASS), moesuito-dev/porto#621.
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -2860,6 +2862,7 @@ impl State {
             toggles: _,
             mode_pinned,
             v21c_held, // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
+            v21d_held, // porto: V21d recorder (LARP_V21D_PASS), moesuito-dev/porto#621.
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2952,6 +2955,7 @@ impl State {
         cached_uavs[1].reuse();
         *mode_pinned = false;
         v21c_held.done(); // porto: V21c recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
+        v21d_held.done(); // porto: V21d recorder (LARP_V21D_PASS), moesuito-dev/porto#621.
     }
 
     /// Samples the live switches once for the operation that begins
@@ -3476,6 +3480,117 @@ impl State {
         count_dispatched();
     }
     // porto: end V21c recorder helpers (LARP_V21C_PASS), moesuito-dev/porto#616.
+
+    // porto: begin V21d recorder helpers (LARP_V21D_PASS), moesuito-dev/porto#621.
+    /// larp holds a quad sample mask other than all ones: its draw would take
+    /// its variant. (All ones is what the title's flush sends for "no mask".)
+    pub(crate) fn v21d_quad_mask(&self) -> bool {
+        self.quad_mask.is_some_and(|m| m != u64::MAX)
+    }
+
+    /// The draw's state through larp's own setters, each only where larp's
+    /// view of the list differs (V6's `v6_set`), so larp's next draw finds the
+    /// list as it left it; the targets always (their records may be new).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn v21d_set_state(
+        &mut self,
+        list: &HostList,
+        topology: u32,
+        viewport: D3D12_VIEWPORT,
+        scissor: RECT,
+        blend: [f32; 4],
+        stencil: u32,
+        bounds: [f32; 2],
+        target: u64,
+    ) {
+        if !self.topology_set || self.topology != topology {
+            self.set_topology(list, topology);
+        }
+        let same_viewport = |v: &D3D12_VIEWPORT| {
+            [v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth].map(f32::to_bits)
+                == [viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height, viewport.MinDepth, viewport.MaxDepth]
+                    .map(f32::to_bits)
+        };
+        if !(self.viewports.len() == 1 && same_viewport(&self.viewports[0])) {
+            self.set_viewports(list, &[viewport]);
+        }
+        if self.scissors.as_slice() != [scissor] {
+            self.set_scissors(list, &[scissor]);
+        }
+        if self.blend.map(|b| b.map(f32::to_bits)) != Some(blend.map(f32::to_bits)) {
+            self.set_blend_factor(list, Some(&blend));
+        }
+        if self.stencil != Some(stencil) {
+            self.set_stencil_ref(list, stencil);
+        }
+        if self.depth_bounds.map(|b| b.map(f32::to_bits)) != Some(bounds.map(f32::to_bits)) {
+            self.set_depth_bounds(list, bounds[0], bounds[1]);
+        }
+        self.set_targets(list, &[target], 0);
+    }
+
+    /// Heaps, the graphics root signature and the pipeline for a recorded
+    /// draw (the graphics twin of `v21c_prepare_bind`): larp's next bind
+    /// knows none of the root arguments.
+    pub(crate) fn v21d_prepare_bind(
+        &mut self,
+        list: &HostList,
+        heaps: [usize; 2],
+        host_heaps: [Option<ID3D12DescriptorHeap>; 2],
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        name: &str,
+    ) {
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
+        let l = &list.list;
+        if self.host_heaps != heaps {
+            host_heaps.iter().flatten().for_each(|h| list.keep(h));
+            // SAFETY: an open host list and shader-visible heaps kept above.
+            unsafe { l.SetDescriptorHeaps(&host_heaps) };
+            self.host_heaps = heaps;
+            self.host_roots = [0; 2];
+            self.invalidate_roots();
+            self.sent.begin(true);
+        }
+        let root_raw = root.as_raw() as usize;
+        if self.host_roots[0] != root_raw {
+            // SAFETY: an open host list and live root signature kept below.
+            unsafe { l.SetGraphicsRootSignature(root) };
+            self.host_roots[0] = root_raw;
+            list.keep(root);
+        }
+        let pso_raw = pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
+            // SAFETY: an open host list and live pipeline kept below.
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso_raw;
+            list.used_pipeline(name);
+            list.keep(pso);
+            list.keep(root);
+        }
+        self.sent.begin(false);
+        self.invalidate_roots_bp(0);
+    }
+
+    /// The bound targets noted as rendered to (larp's draw does it at its bind).
+    pub(crate) fn v21d_targets_used(&mut self, list: &HostList) -> Vec<usize> {
+        self.targets_used(list);
+        self.targets.clone()
+    }
+
+    /// A view the recorded draw reads made readable on `list`, as larp's
+    /// table entries are.
+    pub(crate) fn v21d_readable(list: &HostList, view: &View) {
+        let _ = readable(list, ResourceType::Srv, view, None);
+    }
+
+    pub(crate) fn v21d_hold_table(&mut self, table: std::sync::Arc<crate::v21d_direct::Table>) {
+        self.v21d_held.push(table);
+        count_drawn();
+    }
+    // porto: end V21d recorder helpers (LARP_V21D_PASS), moesuito-dev/porto#621.
 
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host

@@ -9,13 +9,25 @@
 //! bracketed by `v21b::enter_run(Site::V6, PassRun::{First, Second})` (and still
 //! forwards to `v21d::on_call` if `LARP_V21D_PROBE=1` is also set).
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use larp_gpu::v21b::{self, PassRun, Site};
+use larp_gpu::v21c_reader::{BarrierFlush, Process};
 use larp_gpu::v21d;
+use larp_gpu::v21d_direct::{self as direct, Mode};
+use larp_gpu::v21d_reader::{self as reader, Counts, Direct, Refusal, Site as DrawSite};
 use larp_loader::callhook::{self, Regs};
 
 static ORIGINAL_V6: AtomicUsize = AtomicUsize::new(0);
+/// The title image's base, for the reader (V21d direct).
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+/// The verified barrier flush, 0 if none (V21d direct).
+static BARRIER_FLUSH: AtomicUsize = AtomicUsize::new(0);
+/// Seconds per V21d direct report line.
+const REPORT_SECS: u64 = 30;
 
 /// Three-argument draw thunk matching V6's call site (`rcx` context, `edx`
 /// vertices, `r8d` first vertex; same arity as `before_draw` and `larp_gpu::v21d`).
@@ -35,6 +47,16 @@ extern "system" fn hook_v6(ctx: u64, vertices: u32, start_vertex: u32) -> u64 {
     // SAFETY: `ORIGINAL_V6` holds `base + THUNK_RVA`, stored before patching.
     let original: DrawThunk =
         unsafe { std::mem::transmute::<usize, DrawThunk>(ORIGINAL_V6.load(Ordering::Acquire)) };
+    match direct::mode() {
+        Some(Mode::Direct) => return direct_call(ctx, vertices, start_vertex, original),
+        Some(Mode::Time) => {
+            let started = Instant::now();
+            let result = original(ctx, vertices, start_vertex);
+            direct::note_original(started.elapsed().as_nanos() as u64);
+            return result;
+        }
+        None => {}
+    }
     if v21b::is_armed(Site::V6) {
         v21b::note_hook_call(Site::V6);
         let seq = v21b::next_call_seq(Site::V6);
@@ -50,16 +72,21 @@ extern "system" fn hook_v6(ctx: u64, vertices: u32, start_vertex: u32) -> u64 {
     }
 }
 
-/// Places the hook when `LARP_V21D_PROBE=1` and/or `LARP_V21B_COMPARE=1` is on
+/// Places the hook when `LARP_V21D_PROBE=1`, `LARP_V21D_PASS` and/or `LARP_V21B_COMPARE=1` is on
 /// and the bytes around the site are the reference build's (`v21d::arm`).
 /// Otherwise changes nothing.
 ///
 /// # Safety
-/// `base` is the mapped title image and no title thread runs yet.
-pub unsafe fn install(base: usize) {
+/// `base` is the mapped title image of `image_len` bytes and no title
+/// thread runs yet.
+pub unsafe fn install(base: usize, image_len: usize) {
     let v21d_on = v21d::on();
     let v21b_on = v21b::on();
-    if !v21d_on && !v21b_on {
+    let direct_on = direct::on();
+    if !direct_on {
+        tracing::info!("V21d direct: off ({} is not set)", direct::SWITCH);
+    }
+    if !v21d_on && !v21b_on && !direct_on {
         return;
     }
     let window = v21d::window_at(base);
@@ -75,6 +102,9 @@ pub unsafe fn install(base: usize) {
         })
     };
     if !site_ok {
+        if direct_on {
+            tracing::info!("V21d direct: armed=no (site bytes did not match)");
+        }
         if v21b_on {
             tracing::info!("v21b compare: site=v6 armed=no (site bytes did not match)");
         }
@@ -82,12 +112,15 @@ pub unsafe fn install(base: usize) {
     }
     let site = base + v21d::CALL_SITE_RVA as usize;
     let target = base + v21d::THUNK_RVA as usize;
-    if v21b_on && v21b::arm(Site::V6) {
+    let compare = v21b_on && v21b::arm(Site::V6);
+    if compare || direct_on {
         ORIGINAL_V6.store(target, Ordering::Release);
+        IMAGE_BASE.store(base, Ordering::Release);
         let old = expected_v6_call_bytes();
         // SAFETY: `site` matched the reference build's call bytes; single patch
         // installed before any title thread runs.
         match unsafe { larp_loader::call_site(site, &old, hook_v6 as *const () as usize) } {
+            Ok(()) if !compare => armed_direct(base, image_len, site, false),
             Ok(()) => {
                 v21b::set_armed(Site::V6, true);
                 tracing::info!(
@@ -95,6 +128,9 @@ pub unsafe fn install(base: usize) {
                     rva = format_args!("+{:#x}", v21d::CALL_SITE_RVA),
                     "v21b compare: armed at shared V21d call site"
                 );
+                if direct_on {
+                    armed_direct(base, image_len, site, true);
+                }
                 if v21d_on {
                     tracing::info!(
                         "V21d probe: sharing V21b hook at +{:#x}",
@@ -102,7 +138,7 @@ pub unsafe fn install(base: usize) {
                     );
                 }
             }
-            Err(e) => tracing::warn!(error = %e, "v21b compare: site=v6 hook not placed"),
+            Err(e) => tracing::warn!(error = %e, "V21d/v21b: site=v6 hook not placed"),
         }
         return;
     }
@@ -119,6 +155,157 @@ unsafe extern "C" fn before_draw(regs: *mut Regs) {
     // SAFETY: the thunk passes its saved registers.
     let regs = unsafe { &*regs };
     v21d::on_call(regs.rcx as usize, regs.rdx as u32, regs.r8 as u32);
+}
+
+/// The recorder is armed: the barrier flush found, one line, the reporter.
+fn armed_direct(base: usize, image_len: usize, site: usize, compare: bool) {
+    // SAFETY: `base`, `image_len` cover the mapped title image (`install`).
+    let flush = unsafe { BarrierFlush::find(base, image_len) };
+    BARRIER_FLUSH.store(flush.map_or(0, BarrierFlush::as_raw), Ordering::Release);
+    tracing::info!(
+        "V21d direct: armed=yes mode={:?} site={site:#x} (title+{:#x}) target=title+{:#x} barrier_flush={} wrong_output={} compare={compare}",
+        direct::mode(),
+        v21d::CALL_SITE_RVA,
+        v21d::THUNK_RVA,
+        flush.is_some(),
+        direct::controls().wrong_output,
+    );
+    if let Err(e) = std::thread::Builder::new()
+        .name("v21d-report".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_secs(REPORT_SECS));
+                if let Some(line) = direct::take_report_line() {
+                    tracing::info!("{line}");
+                }
+            }
+        })
+    {
+        tracing::warn!("V21d direct: reporter thread not started ({e})");
+    }
+}
+
+/// A panic in the reader or the recorder before the draw landed is a
+/// refusal: the original then runs.
+fn guarded<T>(f: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Refusal::Why("panicked")))
+}
+
+/// The engine's callback, then the draw read whole (`after` set once the
+/// callback ran: a refusal from then on comes after it).
+fn read_here(
+    ctx: u64,
+    vertices: u32,
+    start_vertex: u32,
+    after: &Cell<bool>,
+) -> Result<Direct, Refusal> {
+    let base = IMAGE_BASE.load(Ordering::Acquire) as u64;
+    reader::before_callback(&Process, base, ctx)?;
+    // SAFETY: in place of the engine's draw, on the title's thread, with its context.
+    let site = unsafe { DrawSite::new(base, ctx) };
+    let dirty = site.callback()?;
+    after.set(true);
+    let counts = Counts {
+        vertices,
+        instances: 1,
+        first_vertex: start_vertex,
+    };
+    reader::read_direct(&Process, base, ctx, counts, dirty, &direct::constant_of)
+}
+
+/// The barriers the title queued for this draw, then the draw recorded.
+fn flush_and_record(ctx: u64, d: &Direct) -> Result<(), Refusal> {
+    let flush = BARRIER_FLUSH.load(Ordering::Acquire);
+    // SAFETY: on the title's thread that owns `ctx`, with its list live; the
+    // address was verified against this image by `BarrierFlush::find`.
+    unsafe { reader::flush_barriers(ctx, (flush != 0).then(|| BarrierFlush::from_raw(flush)))? };
+    direct::checked(direct::draw(d))
+}
+
+/// `LARP_V21D_PASS=direct`: the draw recorded in place of the original's; any
+/// refusal runs the original. With V21b's comparator armed, larp's path runs
+/// first and the recorder second, both captured.
+fn direct_call(ctx: u64, vertices: u32, start_vertex: u32, original: DrawThunk) -> u64 {
+    let started = Instant::now();
+    direct::clear_marks();
+    let after = Cell::new(false);
+    let read = guarded(|| read_here(ctx, vertices, start_vertex, &after));
+    let read_ns = started.elapsed().as_nanos() as u64;
+    let after = after.get();
+    if v21b::is_armed(Site::V6) {
+        v21b::note_hook_call(Site::V6);
+        let seq = v21b::next_call_seq(Site::V6);
+        v21b::enter_run(Site::V6, PassRun::First, seq);
+        let first = original(ctx, vertices, start_vertex);
+        v21b::leave_run();
+        let recorded = read.and_then(|d| {
+            v21b::enter_run(Site::V6, PassRun::Second, seq);
+            let started = Instant::now();
+            let outcome = guarded(|| flush_and_record(ctx, &d));
+            let ns = started.elapsed().as_nanos() as u64;
+            // Closed before any fallback runs, so larp's path is never captured as `Second`.
+            v21b::leave_run();
+            outcome.map(|()| ns)
+        });
+        return match recorded {
+            Ok(ns) => {
+                direct::note_recorded(read_ns + ns);
+                first
+            }
+            // The draw landed (a panic after it): the target holds the recorded
+            // draw, so larp's path must not draw a third time.
+            Err(_) if direct::landed() => {
+                direct::note_refused(Refusal::Why("panicked after the draw"), true);
+                first
+            }
+            // The target was cleared to the poison colour and nothing drew on it:
+            // larp's path draws once more to restore it (compare refuses a
+            // pipeline that blends or reads its target, so this draw is whole).
+            Err(why) if direct::poisoned() => {
+                direct::note_refused(why, true);
+                original(ctx, vertices, start_vertex)
+            }
+            // Refused before the target was touched: it still holds `first`'s
+            // output, so the draw is not run twice.
+            Err(why) => {
+                direct::note_refused(why, after);
+                first
+            }
+        };
+    }
+    let read = match read {
+        Ok(d) => d,
+        Err(why) => {
+            direct::note_refused(why, after);
+            return original(ctx, vertices, start_vertex);
+        }
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| flush_and_record(ctx, &read)));
+    let base = IMAGE_BASE.load(Ordering::Acquire) as u64;
+    // SAFETY: as in `read_here`.
+    let site = unsafe { DrawSite::new(base, ctx) };
+    match outcome {
+        Ok(Ok(())) => {
+            site.flushed();
+            direct::note_recorded(started.elapsed().as_nanos() as u64);
+            // In place of the thunk's result, as V6's `direct` returns (V21c's call site too).
+            0
+        }
+        // The draw is on the list: the original must not draw it again.
+        Err(_) if direct::landed() => {
+            site.flushed();
+            direct::note_refused(Refusal::Why("panicked after the draw"), true);
+            0
+        }
+        Ok(Err(why)) => {
+            direct::note_refused(why, true);
+            original(ctx, vertices, start_vertex)
+        }
+        Err(_) => {
+            direct::note_refused(Refusal::Why("panicked"), true);
+            original(ctx, vertices, start_vertex)
+        }
+    }
 }
 
 #[cfg(test)]

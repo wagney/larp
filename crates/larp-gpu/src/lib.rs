@@ -148,6 +148,8 @@ pub mod e28; // porto: E28's seam-reach timers and tag-only phase mode (LARP_E28
 pub mod v21c; // porto: V21c's counters-only probe (LARP_V21C_PROBE), moesuito-dev/porto#616.
 pub mod v21c_direct; // porto: V21c's direct compute recorder (LARP_V21C_PASS), moesuito-dev/porto#616.
 pub mod v21c_reader; // porto: V21c's context reader (the stop rule's head), porto#616.
+pub mod v21d_direct; // porto: V21d's direct graphics recorder (LARP_V21D_PASS), moesuito-dev/porto#621.
+pub mod v21d_reader; // porto: V21d's graphics context reader and site (LARP_V21D_PASS), moesuito-dev/porto#621.
 pub mod v31; // porto: V31's counters-only probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
 #[cfg(feature = "diagnostics")]
 mod writers;
