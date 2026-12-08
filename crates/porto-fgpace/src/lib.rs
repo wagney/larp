@@ -1,6 +1,7 @@
 //! Porto V22 (moesuito-dev/porto#629): frame generation pacing for larp's
 //! own presenting side (`larp-gpu`'s `dlssfg`), behind `LARP_V22_FG_PACING`
-//! (off unless `1`).
+//! (on by default since the class C A/B of 2026-12-08; `0`, `off` or `false`
+//! turns it off). V22 and V27 act only while frame generation is on.
 //!
 //! larp generates the frames between the title's on a list of its own and
 //! shows them on the title's swap chain itself (FidelityFX's frame
@@ -29,8 +30,8 @@
 //! the generated ones go, as it always did.
 //!
 //! V27 (porto#671), for the title's frames faster than the frame-rate cap
-//! allows with frame generation, behind `LARP_V27_FG_OUTPUT_CAP` (off
-//! unless `1`; the hold's budget with V22's pacing on only):
+//! allows with frame generation, behind `LARP_V27_FG_OUTPUT_CAP` (on by
+//! default, `0` turns it off; the hold's budget with V22's pacing on only):
 //!
 //! - the base cap: with N pictures to each frame and a cap of L frames a
 //!   second (the settings' `frame_rate`), larp's frame clock runs at L/N at
@@ -49,8 +50,8 @@
 //!   at the capped rate, and the title's own is never held past its slot.
 //!   (larp's pictures are one set, written again by the next frame: they
 //!   cannot be kept past it.)
-//! - behind `LARP_V27_DISPLAY_PACED` (off unless `1`, active only with both
-//!   `LARP_V22_FG_PACING=1` and `LARP_V27_FG_OUTPUT_CAP=1`): GPU-completion
+//! - behind `LARP_V27_DISPLAY_PACED` (on by default, `0` turns it off; active
+//!   only with V22's pacing and V27's cap both on): GPU-completion
 //!   display spacing ([`display_paced`]), where the first generated picture is
 //!   presented immediately behind its generation list and `Shown::Kept` is
 //!   paced via a closed-loop offset from graphics-queue fence completions
@@ -98,7 +99,19 @@ pub const SPIN: Duration = Duration::from_millis(2);
 /// How often the pacing line is written.
 const LINE_EVERY: Duration = Duration::from_secs(5);
 
-/// Whether `value` turns the switch on.
+/// Whether a default-on switch (V22, V27's cap, V27's display pacing) is on
+/// for `value`: only `0`, `off` or `false` turn it off (`porto_v16`'s helper,
+/// #63).
+fn default_on(value: Option<&str>) -> bool {
+    porto_v16::parse_default_on_flag(value)
+}
+
+/// Whether V22 was asked for by name (`value` set and on), not by default.
+fn explicitly_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty()) && default_on(value)
+}
+
+/// Whether `value` turns an off-by-default switch (V27's probe) on.
 fn switched_on(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -111,10 +124,10 @@ fn switched_on(value: Option<&str>) -> bool {
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = switched_on(std::env::var(SWITCH).ok().as_deref());
+        let on = default_on(std::env::var(SWITCH).ok().as_deref());
         if on {
             tracing::info!(
-                "frame generation pacing: V22's ({SWITCH}=1): every picture shown by the pacing \
+                "frame generation pacing: V22's ({SWITCH}, on by default): every picture shown by the pacing \
                  thread, the generated one a step after the last rendered one (held a quarter \
                  step at most), the interval the mean of the last nine arrivals without hitches"
             );
@@ -133,10 +146,10 @@ pub fn on() -> bool {
 pub fn cap_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = switched_on(std::env::var(CAP_SWITCH).ok().as_deref());
+        let on = default_on(std::env::var(CAP_SWITCH).ok().as_deref());
         if on {
             tracing::info!(
-                "frame generation output cap (V27, {CAP_SWITCH}=1): the title's frames at most the \
+                "frame generation output cap (V27, {CAP_SWITCH}, on by default): the title's frames at most the \
                  frame-rate cap over the pictures per frame; with {SWITCH}=1, the pictures of a frame \
                  all due before the next frame"
             );
@@ -149,11 +162,11 @@ pub fn cap_on() -> bool {
 pub fn display_paced_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = switched_on(std::env::var(DISPLAY_PACED_SWITCH).ok().as_deref());
+        let on = default_on(std::env::var(DISPLAY_PACED_SWITCH).ok().as_deref());
         if on {
             tracing::info!(
-                "frame generation display-paced (V27, {DISPLAY_PACED_SWITCH}=1): active when \
-                 {SWITCH}=1 and {CAP_SWITCH}=1"
+                "frame generation display-paced (V27, {DISPLAY_PACED_SWITCH}, on by default): active when \
+                 {SWITCH} and {CAP_SWITCH} are on"
             );
         }
         on
@@ -203,11 +216,23 @@ pub fn base_cap(selected: Duration, rate: u32, each: u32) -> Duration {
     selected.max(Duration::from_secs(1) * (each + 1) / rate)
 }
 
-/// The cap and count [`base_interval`] last capped the clock for.
-static BASE_FOR: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The cap and count [`base_interval`] last capped the clock for: starts
+/// [`UNCAPPED`], as larp's clock does.
+static BASE_FOR: AtomicU64 = AtomicU64::new(UNCAPPED);
+
+/// The key of a clock with no generated pictures counted, whatever the cap:
+/// [`base_cap`] then leaves the clock as larp has it. One key for all of
+/// them, so with frame generation off (on by default since 2026-12-08)
+/// [`base_moved`] never sets larp's clock again when the cap changes:
+/// larp's own `setting_rate` does that, as without V27.
+const UNCAPPED: u64 = 0;
 
 fn base_key(rate: u32, each: u32) -> u64 {
-    (u64::from(rate) << 32) | u64::from(each)
+    if each == 0 {
+        UNCAPPED
+    } else {
+        (u64::from(rate) << 32) | u64::from(each)
+    }
 }
 
 /// V27: how long after the last generated picture was made the cap still
@@ -240,6 +265,9 @@ pub fn capped_each(each: u32, generating: bool) -> u32 {
 /// `each` as the cap counts it now ([`capped_each`]).
 fn each_now(each: u32) -> u32 {
     let made = LAST_MADE.load(Relaxed);
+    if each == 0 || made == 0 {
+        return 0; // frame generation off, or never made a picture: no clock read
+    }
     let last = (made != 0).then(|| origin() + Duration::from_nanos(made - 1));
     capped_each(each, generating(last, Instant::now()))
 }
@@ -874,11 +902,14 @@ pub fn done(kept: bool, at: Instant) {
 /// Whether V22 keeps frame generation on larp's own presenting side where
 /// the Streamline backend was picked (`streamline`: `LARP_FG_BACKEND=streamline`,
 /// the F10 menu's frame generation pacing, or `larp run`'s pick for MFG
-/// Unlocker; `larp-gpu`'s `slfg::backend_streamline`). On, V22's pacer is
-/// the one that runs: Streamline is not started, and this says so. Off,
-/// larp's choice stands.
+/// Unlocker; `larp-gpu`'s `slfg::backend_streamline`). Only with V22 asked
+/// for **explicitly** (`LARP_V22_FG_PACING=1`, or the Porto page's row set to
+/// on): V22's pacer is the one that runs, Streamline is not started, and this
+/// says so. With V22 on only by default, or off, larp's choice stands: the
+/// default must not take Streamline (and MFG Unlocker) from whoever asked
+/// for it.
 pub fn keeps_own_pacer(streamline: bool) -> bool {
-    let keeps = streamline && on();
+    let keeps = streamline && explicitly_on(std::env::var(SWITCH).ok().as_deref()) && on();
     if keeps {
         tracing::warn!(
             "frame generation: {SWITCH}=1, so larp's own presenting side runs, paced by V22;              the Streamline backend (LARP_FG_BACKEND, the F10 menu, MFG Unlocker's pick) is              not started"
@@ -904,6 +935,54 @@ mod tests {
         assert!(switched_on(Some("1")));
         assert!(switched_on(Some(" ON ")));
         assert!(switched_on(Some("true")));
+    }
+
+    /// V22, V27's cap and V27's display pacing: on by default (class C,
+    /// 2026-12-08), off only when asked.
+    #[test]
+    fn the_fg_switches_are_on_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some(" ON "), Some("true")] {
+            assert!(default_on(on), "{on:?}");
+        }
+        for off in [
+            Some("0"),
+            Some(" 0 "),
+            Some("off"),
+            Some("OFF"),
+            Some("false"),
+        ] {
+            assert!(!default_on(off), "{off:?}");
+        }
+        // The probe is not one of them: still off unless asked.
+        assert!(!switched_on(None));
+    }
+
+    /// Only a named V22 takes the Streamline backend away; the default does not.
+    #[test]
+    fn only_an_explicit_v22_is_explicit() {
+        assert!(!explicitly_on(None));
+        assert!(!explicitly_on(Some("")));
+        assert!(!explicitly_on(Some("  ")));
+        assert!(!explicitly_on(Some("0")));
+        assert!(!explicitly_on(Some("off")));
+        assert!(explicitly_on(Some("1")));
+        assert!(explicitly_on(Some("on")));
+    }
+
+    /// With no generated pictures counted (frame generation off), every cap
+    /// is the same key, so `base_moved` never sets larp's clock again when
+    /// the cap changes, and the key starts there.
+    #[test]
+    fn with_no_generated_pictures_the_cap_has_one_key() {
+        assert_eq!(base_key(30, 0), UNCAPPED);
+        assert_eq!(base_key(60, 0), UNCAPPED);
+        assert_eq!(base_key(0, 0), UNCAPPED);
+        assert_ne!(base_key(60, 1), UNCAPPED);
+        assert_ne!(base_key(60, 1), base_key(120, 1));
+        assert_ne!(base_key(0, 1), UNCAPPED);
+        assert_eq!(each_now(0), 0);
+        let d = Duration::from_millis(16);
+        assert_eq!(base_cap(d, 60, 0), d);
     }
 
     #[test]

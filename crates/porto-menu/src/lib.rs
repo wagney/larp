@@ -60,9 +60,23 @@ pub const ROWS: &[Row] = &[
     Row {
         key: "fg_pacing",
         env: "LARP_V22_FG_PACING",
-        choices: &[("0", "porto.off"), ("1", "porto.on")],
+        choices: &[("1", "porto.on"), ("0", "porto.off")],
         when: When::NextStart,
         help: "porto.fg_pacing.help",
+    },
+    Row {
+        key: "fg_output_cap",
+        env: "LARP_V27_FG_OUTPUT_CAP",
+        choices: &[("1", "porto.on"), ("0", "porto.off")],
+        when: When::NextStart,
+        help: "porto.fg_output_cap.help",
+    },
+    Row {
+        key: "display_paced",
+        env: "LARP_V27_DISPLAY_PACED",
+        choices: &[("1", "porto.on"), ("0", "porto.off")],
+        when: When::NextStart,
+        help: "porto.display_paced.help",
     },
     Row {
         key: "antilag2",
@@ -448,6 +462,37 @@ bvh_quality = default
                 source: Source::Environment,
             }
         );
+    }
+
+    #[test]
+    fn the_fg_pacing_rows_default_to_on_and_zero_turns_them_off() {
+        for key in ["fg_pacing", "fg_output_cap", "display_paced"] {
+            let row = row_for(key).expect("the row");
+            assert_eq!(
+                effective(row, None, None, &[]),
+                Value {
+                    value: "1",
+                    source: Source::Default,
+                },
+                "{key}"
+            );
+            assert_eq!(
+                effective(row, None, Some("0"), &[]),
+                Value {
+                    value: "0",
+                    source: Source::File,
+                },
+                "{key}"
+            );
+            assert_eq!(
+                effective(row, Some("0"), None, &[]),
+                Value {
+                    value: "0",
+                    source: Source::Environment,
+                },
+                "{key}"
+            );
+        }
     }
 
     #[test]

@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 tracing.workspace = true
+# The default-on switch parser (`parse_default_on_flag`, #63).
+porto-v16 = { path = "../porto-v16" }
 
 [lints]
 workspace = true

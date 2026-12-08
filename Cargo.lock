@@ -502,6 +502,7 @@ dependencies = [
 name = "porto-fgpace"
 version = "0.1.0"
 dependencies = [
+ "porto-v16",
  "tracing",
 ]
 
