@@ -415,13 +415,21 @@ enum Lookup {
 
 impl Pipe {
     fn find(pipes: &mut Vec<Pipe>, title: usize, table: u32) -> Lookup {
+        let host = crate::pipeline::host_pipeline(title as This);
         if let Some(i) = pipes
             .iter()
             .position(|p| p.title == title && p.table == table)
         {
-            return Lookup::Is(i);
+            // By host object, as larp's own bind: a title pipeline released and
+            // another made at its address is another host pipeline (larp#87).
+            match still_current(pipes[i].pso.as_raw() as usize, host.map(|h| h.pso.as_raw() as usize)) {
+                Hit::Current => return Lookup::Is(i),
+                Hit::Stale => {
+                    pipes.swap_remove(i);
+                }
+            }
         }
-        let Some(host) = crate::pipeline::host_pipeline(title as This) else {
+        let Some(host) = host else {
             return Lookup::Making;
         };
         let spec = match GfxSpec::check(&parts_of(host, title), table) {
@@ -445,6 +453,19 @@ impl Pipe {
         });
         Lookup::Is(pipes.len() - 1)
     }
+}
+
+/// Whether a cached entry still names the title pipeline's host object.
+#[derive(Debug, PartialEq, Eq)]
+enum Hit {
+    Current,
+    Stale,
+}
+
+/// A cached entry made for host pipeline `cached` against the title
+/// pipeline's host pipeline `now` (`None` while one is being made).
+fn still_current(cached: usize, now: Option<usize>) -> Hit {
+    if now == Some(cached) { Hit::Current } else { Hit::Stale }
 }
 
 /// Dynamic host descriptor slots of one recorded draw's table, kept with what
@@ -932,6 +953,15 @@ pub fn take_report_line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_pipeline_is_kept_only_for_the_same_host_object() {
+        assert_eq!(still_current(0x1000, Some(0x1000)), Hit::Current);
+        // Released and made again at the same title address: another host object.
+        assert_eq!(still_current(0x1000, Some(0x2000)), Hit::Stale);
+        // The new one still being made: the old entry is not used meanwhile.
+        assert_eq!(still_current(0x1000, None), Hit::Stale);
+    }
 
     fn stage(words: Vec<(RootType, u8, u32)>, tables: Vec<TableParts>) -> StageParts {
         StageParts {
