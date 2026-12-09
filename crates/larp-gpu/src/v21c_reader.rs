@@ -513,8 +513,23 @@ fn u64_at(slice: &[u8], off: usize) -> u64 {
 /// Reads the full direct compute-dispatch payload from `ctx` before the title's
 /// `gfx_dispatch` runs.
 pub fn read_direct(ctx: u64, image_base: usize, groups: [u32; 3]) -> Result<Direct, DirectRefusal> {
+    if crate::v36::on() { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // SAFETY: `ctx` is the live context at V21c's call site, on the title's // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // thread, before the call returns; the object is at least `CTX_SPAN` long // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // (`crate::v36`). The globals are the image's, or 0 for no image. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        if let Some(m) = unsafe { crate::v36::AtCall::over_process(ctx, heap_globals(image_base)) } { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            return read_direct_with(&m, ctx, image_base, groups); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     read_direct_with(&Process, ctx, image_base, groups)
 }
+
+/// The image's view and sampler heap globals, for V36's plain ranges. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+fn heap_globals(image_base: usize) -> [u64; 2] { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    let base = image_base as u64; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    if base == 0 { return [0, 0]; } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    [base.wrapping_add(IMAGE_VIEW_HEAP), base.wrapping_add(IMAGE_SAMPLER_HEAP)] // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+} // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
 
 /// [`read_direct`] over any memory.
 pub fn read_direct_with(
@@ -711,6 +726,12 @@ pub fn read_direct_with(
 
 /// Number of barrier groups queued on `ctx`'s holder.
 pub fn queued_barriers(ctx: u64) -> Option<u32> {
+    if crate::v36::on() { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // SAFETY: as in `read_direct`: the count is inside the context span. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        if let Some(m) = unsafe { crate::v36::AtCall::over_process(ctx, [0, 0]) } { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            return queued_barriers_with(&m, ctx); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     queued_barriers_with(&Process, ctx)
 }
 
@@ -1099,6 +1120,48 @@ mod tests {
         m.bytes(HANDLE1 + 8, &40u32.to_le_bytes());
         m
     }
+
+    #[test] // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn v36_plain_ranges_read_the_same_direct() { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        /// Sparse memory that records each read. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        struct Logged<'a>(&'a Sparse, std::cell::RefCell<Vec<(u64, usize)>>); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        impl Memory for Logged<'_> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            fn read(&self, at: u64, out: &mut [u8]) -> bool { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+                self.1.borrow_mut().push((at, out.len())); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+                self.0.read(at, out) // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let globals = [IMAGE as u64 + IMAGE_VIEW_HEAP, IMAGE as u64 + IMAGE_SAMPLER_HEAP]; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let uav = &FLAT[1]; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let run = |m: &Sparse| { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            let plain = Logged(m, Default::default()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            let checked = Logged(m, Default::default()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            let at_call = crate::v36::AtCall::with(CTX, globals, &plain, &checked).expect("a context"); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            plain.1.borrow_mut().clear(); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            assert_eq!(read_direct_with(&at_call, CTX, IMAGE, [1, 1, 1]), read_direct_with(m, CTX, IMAGE, [1, 1, 1])); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (plain.1.take(), checked.1.take()) // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // The context words and the globals go plain. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let (plain, checked) = run(&good_direct()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(plain, vec![ // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (CTX + CTX_LIST, 8), (CTX + CTX_DIRTY, 8), (CTX + CTX_PENDING, 8), (CTX + CTX_PROGRAM, 8), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (globals[0], 8), (globals[1], 8), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (CTX + CTX_ROOT_SIG_CACHE, 8), (CTX + CTX_TABLE_CACHE, 8), (CTX + CTX_TABLE_OVERRIDE, 8), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (CTX + uav.objects + 8, 8), (CTX + uav.objects + 16, 8), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        ]); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // The program block, the layout, the object handles and the descriptor records stay checked. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(checked, vec![ // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (PROGRAM + PROGRAM_FULL_BASE, PROGRAM_FULL_LEN), (PROGRAM + PROGRAM_KIND, 8), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (LAYOUT + 8, 8), (LAYOUT + 0x18, 8), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (OBJ0 + uav.handle_at, 8), (HANDLE0, 12), (OBJ1 + uav.handle_at, 8), (HANDLE1, 12), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        ]); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // A program pointer to unmapped memory is a refusal, as with the switch off. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let mut stale = good_direct(); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        stale.forget(PROGRAM + PROGRAM_FULL_BASE, PROGRAM_FULL_LEN as u64); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let (plain, checked) = run(&stale); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert!(plain.iter().all(|&(at, _)| (CTX..CTX + crate::v36::CTX_SPAN).contains(&at))); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(checked, vec![(PROGRAM + PROGRAM_FULL_BASE, PROGRAM_FULL_LEN)]); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
 
     #[test]
     fn direct_reader_reads_two_uavs() {

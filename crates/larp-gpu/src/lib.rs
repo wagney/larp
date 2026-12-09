@@ -158,6 +158,7 @@ pub mod v21c_direct; // porto: V21c's direct compute recorder (LARP_V21C_PASS), 
 pub mod v21c_reader; // porto: V21c's context reader (the stop rule's head), porto#616.
 pub mod v21d_direct; // porto: V21d's direct graphics recorder (LARP_V21D_PASS), moesuito-dev/porto#621.
 pub mod v21d_reader; // porto: V21d's graphics context reader and site (LARP_V21D_PASS), moesuito-dev/porto#621.
+pub mod v36; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
 pub mod v31; // porto: V31's counters-only probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
 #[cfg(feature = "diagnostics")]
 mod writers;
