@@ -311,6 +311,7 @@ mod sampler {
             }
         }
         s.last = now;
+        crate::native_share::frame(); // porto: V41 native share's frame count (LARP_V41_NATIVE_ROW), moesuito-dev/porto#744.
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
@@ -566,6 +567,10 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            if let Some(share) = crate::native_share::row() { // porto: V41 Porto's native share (LARP_V41_NATIVE_ROW), moesuito-dev/porto#744.
+                rows.push(line("Porto", share.head, Tone::Value)); // porto: V41
+                rows.extend(share.recorders.into_iter().map(|(name, n)| line(&format!("  {name}"), n, Tone::Dim))); // porto: V41
+            } // porto: V41
             Panel { columns: COLUMNS, rows }
         }
     }

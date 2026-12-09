@@ -1097,6 +1097,7 @@ impl Draws {
 
     pub(crate) fn record(&self) {
         self.recorded.fetch_add(1, Ordering::Relaxed);
+        crate::native_share::count!("V21d"); // porto: V41 native share's N (LARP_V41_NATIVE_ROW), moesuito-dev/porto#744.
     }
 
     pub(crate) fn submit(&self) {

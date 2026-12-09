@@ -1519,6 +1519,7 @@ impl Dispatches {
     /// +1 for a V21c `Dispatch` recorded onto the list.
     pub(crate) fn record(&self) {
         self.recorded.fetch_add(1, Ordering::Relaxed);
+        crate::native_share::count!("V21c"); // porto: V41 native share's N (LARP_V41_NATIVE_ROW), moesuito-dev/porto#744.
     }
 
     /// Marks every dispatch recorded so far as handed to the card. A list is
