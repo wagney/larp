@@ -1306,6 +1306,8 @@ impl crate::draw::State {
                     list,
                     || records.into_iter().map(|(_, r)| r).collect(),
                     &[],
+                    None,
+                    crate::v21b::Call::Dispatch,
                 );
                 note_compare(started);
             }

@@ -21,6 +21,8 @@ use crate::host::host;
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;
+#[path = "host/v42.rs"] // porto: V42 wrong-depth-func control (LARP_V21B_COMPARE), moesuito-dev/porto#745.
+pub(crate) mod v42; // porto: V42 wrong-depth-func control (LARP_V21B_COMPARE), moesuito-dev/porto#745.
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.

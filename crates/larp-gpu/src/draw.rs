@@ -5313,7 +5313,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
-        self.v21b_capture_after(list, true); // porto: V21b release+diag readback (LARP_V21B_COMPARE)
+        self.v21b_capture_after(list, crate::v21b::Call::Dispatch); // porto: V21b release+diag readback (LARP_V21B_COMPARE), V42 call kind
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -5322,12 +5322,16 @@ impl State {
     }
 
     /// V21b (moesuito-dev/porto#620): release+diagnostics GPU readback hook,
-    /// inert when `LARP_V21B_COMPARE` is off or outside an armed pass.
-    fn v21b_capture_after(&self, list: &HostList, compute: bool) { // porto: V21b
+    /// inert when `LARP_V21B_COMPARE` is off or outside an armed pass. V42
+    /// (moesuito-dev/porto#745): the call's kind, and the depth target of a
+    /// graphics call that writes it, read back with the rest.
+    fn v21b_capture_after(&self, list: &HostList, call: crate::v21b::Call) { // porto: V21b, V42
         if !crate::v21b::on() || crate::v21b::active_run().is_none() {
             return;
         }
+        let compute = call.capture().compute; // porto: V42
         let targets: &[usize] = if compute { &[] } else { &self.targets };
+        let depth = if call.capture().depth { self.v21b_depth() } else { None }; // porto: V42
         let views = || {
             let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
                 return Vec::new();
@@ -5361,8 +5365,44 @@ impl State {
             }
             out
         };
-        crate::v21b_readback::capture_after(list, views, targets);
+        crate::v21b_readback::capture_after(list, views, targets, depth, call); // porto: V42
     }
+
+    /// V42 (moesuito-dev/porto#745): the bound depth target, if the call
+    /// writes it.
+    fn v21b_depth(&self) -> Option<crate::v21b_readback::DepthTarget> { // porto: V42
+        (self.depth != 0 && self.depth_state == DEPTH_WRITE).then(|| crate::v21b_readback::DepthTarget { // porto: V42
+            resource: self.depth, // porto: V42
+            view: self.depth_view.and_then(|record| record.depth_desc()), // porto: V42
+        }) // porto: V42
+    } // porto: V42
+
+    /// V42 (moesuito-dev/porto#745): right before a compared call is
+    /// recorded, its targets saved (first run) or restored (second run), and
+    /// the second run's control applied; inert when `LARP_V21B_COMPARE` is off
+    /// or outside a compared run. A control that binds a pipeline of its own
+    /// leaves the next call to bind the call's again.
+    fn v21b_before_call(&mut self, list: &HostList, call: crate::v21b::Call) { // porto: V42
+        if !crate::v21b::on() || crate::v21b::active_run().is_none() { // porto: V42
+            return; // porto: V42
+        } // porto: V42
+        let bound = crate::v21b_readback::Bound { // porto: V42
+            pipeline: self.pipeline, // porto: V42
+            host_pso: self.host_pipeline, // porto: V42
+            targets: &self.target_views, // porto: V42
+            depth: self.v21b_depth(), // porto: V42
+        }; // porto: V42
+        if crate::v21b_readback::before_call(list, call, &bound) { // porto: V42
+            self.host_pipeline = 0; // porto: V42
+        } // porto: V42
+    } // porto: V42
+
+    /// V42 (moesuito-dev/porto#745): the second run of a compared call under
+    /// the skipped-draw control: the restore and the capture, no call.
+    fn v21b_skipped(&mut self, list: &HostList, call: crate::v21b::Call) { // porto: V42
+        self.v21b_before_call(list, call); // porto: V42
+        self.v21b_capture_after(list, call); // porto: V42
+    } // porto: V42
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
     /// the bound pipeline (`what`: the command as recorded): what it reads
@@ -6148,6 +6188,9 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if let Some(seq) = crate::v21b::p25_pick(self.depth != 0 && self.depth_state == DEPTH_WRITE, crate::v21b::Call::Mesh) { // porto: V42 phase 25's site (LARP_V21B_COMPARE), moesuito-dev/porto#745.
+            return crate::v21b::twice(seq, |draw| if draw { self.dispatch_mesh(list, x) } else { self.v21b_skipped(list, crate::v21b::Call::Mesh) }); // porto: V42
+        } // porto: V42
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
         let x = if x > 65_535 {
@@ -6172,8 +6215,10 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    self.v21b_before_call(list, crate::v21b::Call::Mesh); // porto: V42 save, restore, control (LARP_V21B_COMPARE)
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    self.v21b_capture_after(list, crate::v21b::Call::Mesh); // porto: V42 readback (LARP_V21B_COMPARE)
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -7900,6 +7945,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            self.v21b_before_call(list, crate::v21b::Call::Draw); // porto: V42 save, restore, control (LARP_V21B_COMPARE)
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -7909,7 +7955,7 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
-            self.v21b_capture_after(list, false); // porto: V21b release+diag readback (LARP_V21B_COMPARE)
+            self.v21b_capture_after(list, crate::v21b::Call::Draw); // porto: V21b release+diag readback (LARP_V21B_COMPARE), V42 call kind
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8241,6 +8287,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if let Some(seq) = crate::v21b::p25_pick(self.depth != 0 && self.depth_state == DEPTH_WRITE, crate::v21b::Call::Indirect(kind)) { // porto: V42 phase 25's site (LARP_V21B_COMPARE), moesuito-dev/porto#745.
+            return crate::v21b::twice(seq, |draw| if draw { self.execute_indirect(list, (kind, stride, max), arguments, count) } else { self.v21b_skipped(list, crate::v21b::Call::Indirect(kind)); true }); // porto: V42
+        } // porto: V42
         // One sample of the switches for the whole operation, its bind's
         // included ([`State::mode_pinned`]).
         let mode = self.sample_modes();
@@ -8479,6 +8528,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        self.v21b_before_call(list, crate::v21b::Call::Indirect(kind)); // porto: V42 save, restore, control (LARP_V21B_COMPARE)
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -8501,6 +8551,7 @@ impl State {
                 )
             }
         };
+        self.v21b_capture_after(list, crate::v21b::Call::Indirect(kind)); // porto: V42 readback (LARP_V21B_COMPARE)
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

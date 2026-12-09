@@ -26,12 +26,24 @@
 //! `untouched_texels`) this module does not have. Teaching the reader this
 //! line, or reshaping ours to one of the two, is a follow-up when the wiring
 //! lands and there is a real run to parse.
+//!
+//! V42 (moesuito-dev/porto#745) adds a third site, [`Site::P25`]: phase 25
+//! (cascade shadows 2), found by E28's phase tag (`LARP_E28_PHASE_TAG=1`), at
+//! which larp's own translation of one depth-writing mesh or indirect call a
+//! frame runs twice ([`p25_pick`], [`twice`]). Before the first run the call's
+//! depth target (and its colour targets) are saved to twins on the same list,
+//! and before the second run they are copied back, so both runs start from
+//! the same bytes (`v21b_readback`). The depth target is an output, compared
+//! byte for byte with the rest. Two controls act on the second run itself:
+//! the call drawn with its depth comparison reversed ([`Control::WrongDepthFunc`])
+//! and the call skipped ([`Control::SkippedDraw`]).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 /// The switch that turns the comparator on.
 pub const SWITCH: &str = "LARP_V21B_COMPARE";
@@ -62,14 +74,21 @@ pub enum Site {
     V5,
     /// One graphics draw (V6's site).
     V6,
+    /// Phase 25's depth-writing mesh and indirect calls (V42), picked by
+    /// E28's phase tag; no title address.
+    P25,
 }
 
+/// How many sites there are (the per-site arrays' length).
+const SITES: usize = 3;
+
 impl Site {
-    /// The site word in a log line: `v5` or `v6`.
+    /// The site word in a log line: `v5`, `v6` or `p25`.
     fn word(self) -> &'static str {
         match self {
             Site::V5 => "v5",
             Site::V6 => "v6",
+            Site::P25 => "p25",
         }
     }
 
@@ -78,16 +97,113 @@ impl Site {
         match self {
             Site::V5 => 0,
             Site::V6 => 1,
+            Site::P25 => 2,
         }
     }
 
-    /// The call site's RVA, if known.
+    /// The call site's RVA, if known. Phase 25's site has none: it is the
+    /// phase, found by its tag ([`p25_pick`]).
     fn rva(self) -> Option<u32> {
         match self {
             Site::V5 => V5_SITE,
             Site::V6 => V6_SITE,
+            Site::P25 => None,
         }
     }
+}
+
+/// The kind of call a capture follows, as larp counts it: an
+/// `ExecuteIndirect` is one call whatever its command count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Call {
+    /// `Dispatch` (and `DispatchX`).
+    Dispatch,
+    /// `DrawInstanced`.
+    Draw,
+    /// `DispatchMesh`.
+    Mesh,
+    /// `ExecuteIndirect` with a one-argument signature of this kind (PC
+    /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch).
+    Indirect(u32),
+}
+
+/// The indirect argument kinds larp runs (`State::execute_indirect_in`).
+const INDIRECT_DRAW: u32 = 0;
+const INDIRECT_INDEXED: u32 = 1;
+const INDIRECT_DISPATCH: u32 = 2;
+const INDIRECT_MESH: u32 = 10;
+
+/// What a capture after a call reads back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capture {
+    /// A compute call: its written views only, no targets.
+    pub compute: bool,
+    /// The bound colour targets are outputs.
+    pub colour: bool,
+    /// The bound depth target is an output (when the call writes it).
+    pub depth: bool,
+}
+
+impl Call {
+    /// The capture this call takes: a dispatch (or a compute-kind indirect
+    /// execution) its written views; any graphics call its written views,
+    /// its colour targets and its depth target.
+    pub fn capture(self) -> Capture {
+        let compute = self.compute();
+        Capture {
+            compute,
+            colour: !compute,
+            depth: !compute,
+        }
+    }
+
+    /// A compute call (a dispatch, or an indirect dispatch).
+    pub fn compute(self) -> bool {
+        matches!(self, Call::Dispatch | Call::Indirect(INDIRECT_DISPATCH))
+    }
+
+    /// A graphics call larp runs (a draw, a mesh dispatch, or an indirect
+    /// draw, indexed draw or mesh dispatch).
+    pub fn graphics(self) -> bool {
+        match self {
+            Call::Draw | Call::Mesh => true,
+            Call::Indirect(kind) => matches!(kind, INDIRECT_DRAW | INDIRECT_INDEXED | INDIRECT_MESH),
+            Call::Dispatch => false,
+        }
+    }
+
+    /// Whether the call's cover of its colour targets is known whole: a
+    /// plain draw at V6's site is a full-target draw (V21d's poison is the
+    /// check there); a mesh or indirect call's cover is not known.
+    fn covers_whole(self) -> bool {
+        matches!(self, Call::Draw)
+    }
+
+    /// The call's slot in the per-kind counters: dispatch, draw, mesh,
+    /// indirect (a compute-kind indirect one counts as a dispatch).
+    fn slot(self) -> usize {
+        match self {
+            Call::Dispatch | Call::Indirect(INDIRECT_DISPATCH) => 0,
+            Call::Draw => 1,
+            Call::Mesh => 2,
+            Call::Indirect(_) => 3,
+        }
+    }
+}
+
+/// The per-kind slots' words in the report line.
+const CALL_WORDS: [&str; 4] = ["dispatch", "draw", "mesh", "indirect"];
+
+/// Whether a call needs its targets saved before its first run and restored
+/// before its second (V42): a call that writes its depth target, and a
+/// graphics call with colour targets whose cover is not known whole.
+/// Nothing for a compute call, or a plain draw without depth (V6's, whose
+/// whole-target cover V21d's poison checks).
+pub fn needs_save(call: Call, writes_depth: bool, colour_targets: usize) -> bool {
+    if !call.graphics() {
+        return false;
+    }
+    writes_depth || (colour_targets > 0 && !call.covers_whole())
 }
 
 /// What a deliberate-error control is meant to corrupt.
@@ -99,15 +215,35 @@ pub enum Control {
     WrongTexel,
     /// One constant the pass reads changed.
     WrongConstant,
+    /// V42, on the second run itself: the call drawn with a pipeline whose
+    /// depth comparison is reversed ([`wrong_depth_func`]).
+    WrongDepthFunc,
+    /// V42, on the second run itself: the call not drawn. With the targets
+    /// restored, a recorder that draws nothing leaves them as they were
+    /// before the first run, which must differ.
+    SkippedDraw,
 }
 
+/// How many control kinds there are (the per-control arrays' length).
+const CONTROLS: usize = 5;
+
 impl Control {
+    const ALL: [Control; CONTROLS] = [
+        Control::WrongOutput,
+        Control::WrongTexel,
+        Control::WrongConstant,
+        Control::WrongDepthFunc,
+        Control::SkippedDraw,
+    ];
+
     /// The control's word in the log.
     fn word(self) -> &'static str {
         match self {
             Control::WrongOutput => "output",
             Control::WrongTexel => "texel",
             Control::WrongConstant => "constant",
+            Control::WrongDepthFunc => "depth_func",
+            Control::SkippedDraw => "skipped_draw",
         }
     }
 
@@ -117,8 +253,172 @@ impl Control {
             Control::WrongOutput => 0,
             Control::WrongTexel => 1,
             Control::WrongConstant => 2,
+            Control::WrongDepthFunc => 3,
+            Control::SkippedDraw => 4,
         }
     }
+
+    /// A control that acts on the second run (rather than on a copy of the
+    /// read-back bytes).
+    fn on_second_run(self) -> bool {
+        matches!(self, Control::WrongDepthFunc | Control::SkippedDraw)
+    }
+}
+
+/// Which second-run control, if any, the compared call of sequence number
+/// `seq` takes: one call in four is drawn skipped, one in four with its
+/// depth comparison reversed, the other half are plain comparisons. Only a
+/// call whose targets were saved takes one ([`twice`]).
+pub fn control_for(seq: u64) -> Option<Control> {
+    match seq % 4 {
+        1 => Some(Control::SkippedDraw),
+        3 => Some(Control::WrongDepthFunc),
+        _ => None,
+    }
+}
+
+/// The reversed depth comparison of `func` (a `D3D12_COMPARISON_FUNC`):
+/// less and greater swap (with or without equal), equal and not-equal swap,
+/// never and always swap. `None` for a value outside D3D12's eight.
+pub fn wrong_depth_func(func: i32) -> Option<i32> {
+    const NEVER: i32 = 1;
+    const LESS: i32 = 2;
+    const EQUAL: i32 = 3;
+    const LESS_EQUAL: i32 = 4;
+    const GREATER: i32 = 5;
+    const NOT_EQUAL: i32 = 6;
+    const GREATER_EQUAL: i32 = 7;
+    const ALWAYS: i32 = 8;
+    Some(match func {
+        NEVER => ALWAYS,
+        LESS => GREATER,
+        EQUAL => NOT_EQUAL,
+        LESS_EQUAL => GREATER_EQUAL,
+        GREATER => LESS,
+        NOT_EQUAL => EQUAL,
+        GREATER_EQUAL => LESS_EQUAL,
+        ALWAYS => NEVER,
+        _ => return None,
+    })
+}
+
+/// How a second-run control ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlOutcome {
+    /// The second run differs from the first: caught.
+    Caught,
+    /// The second run reads the same as the first although the first run
+    /// changed its depth target: the comparator missed it.
+    Missed,
+    /// The first run left its depth target as it was before it (compared
+    /// with the saved twin): the call writes nothing here, so no control
+    /// can be judged on it. Not issued.
+    Void,
+    /// A capture of the three produced no bytes. Not issued.
+    Failed,
+}
+
+/// The verdict of a second-run control. Pure, so it is tested without a
+/// device.
+///
+/// `first` and `second` are the two runs' captures; `first_depth` the first
+/// run's depth output and `saved_depth` the same subresources read from the
+/// twin saved before the first run. The control is judged only when the
+/// first run changed its depth target (else [`ControlOutcome::Void`]): a call
+/// that writes nothing cannot tell a recorder that draws nothing from one
+/// that draws. The twin is read right after the save, before either run, so
+/// a restore that did nothing makes the skipped draw read as missed, not void.
+pub fn control_verdict(
+    first: Option<&[Vec<u8>]>,
+    second: Option<&[Vec<u8>]>,
+    first_depth: Option<&[u8]>,
+    saved_depth: Option<&[u8]>,
+) -> ControlOutcome {
+    let (Some(first), Some(second), Some(first_depth), Some(saved_depth)) = (first, second, first_depth, saved_depth)
+    else {
+        return ControlOutcome::Failed;
+    };
+    if compare(first_depth, saved_depth) == Compared::Same {
+        return ControlOutcome::Void;
+    }
+    if control_caught(compare_outputs(first, second).0) {
+        ControlOutcome::Caught
+    } else {
+        ControlOutcome::Missed
+    }
+}
+
+/// A capture's outputs as the comparison may use them: none when an output
+/// that must be compared (the depth target of a call that writes it) was not
+/// read back, so the pair counts as failed and never as same.
+pub fn judged(outputs: Option<&[Vec<u8>]>, missing_required: bool) -> Option<&[Vec<u8>]> {
+    if missing_required { None } else { outputs }
+}
+
+/// Whether `phase` (E28's tag, `phase N: name`) is phase 25.
+pub fn is_phase_25(phase: &str) -> bool {
+    phase == "phase 25" || phase.starts_with("phase 25:")
+}
+
+/// Whether the eligible call of ordinal `n` in this frame is the one
+/// compared: the frame's number modulo last frame's eligible count, so the
+/// compared call walks through the phase's calls over the frames (one a
+/// frame, whatever their number).
+pub fn pick_now(n: u64, frame: u64, last_count: u64) -> bool {
+    n == frame % last_count.max(1)
+}
+
+/// A depth or colour view's shape, as far as the save and the readback need
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewShape {
+    /// No description: mip 0, slice 0 of a 2D texture.
+    Whole,
+    /// One mip of a 2D texture (plane `plane` for a colour view).
+    Texture2D { mip: u32, plane: u32 },
+    /// One mip of a range of slices of a 2D array (`count` `u32::MAX`: to the
+    /// end).
+    Texture2DArray { mip: u32, first: u32, count: u32, plane: u32 },
+    /// Anything else (1D, multisampled, 3D, buffer): not saved nor read.
+    Other,
+}
+
+/// The subresources a view names (by D3D12's index: mip, then slice, then
+/// plane), and the barrier range over them (`[first mip, mips, first slice,
+/// slices, first plane, planes]`). `planes`: the planes of a depth view (1,
+/// or 2 for a depth-stencil format); a colour view takes its own plane.
+/// `None` for a shape the comparator does not handle or a view outside its
+/// texture.
+pub fn view_subresources(shape: ViewShape, mips: u32, array: u32, planes: u32, depth: bool) -> Option<(Vec<u32>, [u32; 6])> {
+    let (mip, first, count, plane) = match shape {
+        ViewShape::Whole => (0, 0, 1, 0),
+        ViewShape::Texture2D { mip, plane } => (mip, 0, 1, plane),
+        ViewShape::Texture2DArray { mip, first, count, plane } => {
+            let count = if count == u32::MAX { array.checked_sub(first)? } else { count };
+            (mip, first, count, plane)
+        }
+        ViewShape::Other => return None,
+    };
+    let (first_plane, plane_count) = if depth { (0, planes) } else { (plane, 1) };
+    if mips == 0 || mip >= mips || count == 0 || first.checked_add(count)? > array || first_plane + plane_count > planes.max(1) {
+        return None;
+    }
+    let mut subs = Vec::with_capacity((count * plane_count) as usize);
+    for p in first_plane..first_plane + plane_count {
+        for slice in first..first + count {
+            subs.push(mip + slice * mips + p * mips * array);
+        }
+    }
+    Some((subs, [mip, 1, first, count, first_plane, plane_count]))
+}
+
+/// The planes of a host texture format (a `DXGI_FORMAT` value): 2 for the
+/// depth-stencil formats and their typeless and view formats, else 1.
+pub fn format_planes(format: i32) -> u32 {
+    // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS,
+    // X32_TYPELESS_G8X24_UINT, R24G8_TYPELESS, D24_UNORM_S8_UINT,
+    // R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT.
+    if matches!(format, 19..=22 | 44..=47) { 2 } else { 1 }
 }
 
 /// The verdict of one comparison.
@@ -177,9 +477,29 @@ pub enum SkipReason {
     AllocFailed,
     /// Mapping a completed readback buffer failed.
     MapFailed,
+    /// V42: a target that needed saving was not saved (a twin not made, or
+    /// a view shape the save does not handle): the second run cannot start
+    /// from the first's bytes, so the pair is not judged.
+    SaveFailed,
+    /// V42: the depth target that must be compared was not read back (not
+    /// hosted, multisampled, its view not handled, or over its cap): the pair
+    /// is not judged, never read as same.
+    DepthNotRead,
 }
 
+const SKIPS: usize = 7;
+
 impl SkipReason {
+    const ALL: [SkipReason; SKIPS] = [
+        SkipReason::NoOutput,
+        SkipReason::SizeOutOfRange,
+        SkipReason::QueueFull,
+        SkipReason::AllocFailed,
+        SkipReason::MapFailed,
+        SkipReason::SaveFailed,
+        SkipReason::DepthNotRead,
+    ];
+
     fn index(self) -> usize {
         match self {
             SkipReason::NoOutput => 0,
@@ -187,6 +507,8 @@ impl SkipReason {
             SkipReason::QueueFull => 2,
             SkipReason::AllocFailed => 3,
             SkipReason::MapFailed => 4,
+            SkipReason::SaveFailed => 5,
+            SkipReason::DepthNotRead => 6,
         }
     }
 
@@ -197,6 +519,8 @@ impl SkipReason {
             SkipReason::QueueFull => "queue_full",
             SkipReason::AllocFailed => "alloc_fail",
             SkipReason::MapFailed => "map_fail",
+            SkipReason::SaveFailed => "save_fail",
+            SkipReason::DepthNotRead => "depth_not_read",
         }
     }
 }
@@ -271,10 +595,20 @@ struct Counters {
     /// can report each kind rather than one sum. V6's rule is "each control
     /// caught": a sum would let a run that caught one of the three read like
     /// one that caught all three.
-    controls: [AtomicU64; 3],
-    controls_caught: [AtomicU64; 3],
+    controls: [AtomicU64; CONTROLS],
+    controls_caught: [AtomicU64; CONTROLS],
+    /// Second-run controls not issued ([`ControlOutcome::Void`] and
+    /// [`ControlOutcome::Failed`]), per control.
+    controls_void: [AtomicU64; CONTROLS],
+    controls_failed: [AtomicU64; CONTROLS],
     /// Skip counts by [`SkipReason`], reported alongside `issued`/`compared`.
-    skips: [AtomicU64; 5],
+    skips: [AtomicU64; SKIPS],
+    /// Compared pairs by call kind ([`Call::slot`]): compared, same, differing.
+    by_call: [[AtomicU64; 3]; 4],
+    /// V42: saves made, and the bytes they copied (a save's twins; a restore
+    /// copies the same again).
+    saves: AtomicU64,
+    saved_bytes: AtomicU64,
     /// Output pairs compared inside the compared captures (a pass that writes
     /// two UAVs adds two per capture), and those that differed, so a pass
     /// whose second output is wrong shows it even though the capture already
@@ -288,7 +622,7 @@ struct Counters {
 
 /// One set of counters per site (`Site::index`), so a V6 result never prints
 /// under `site=v5`.
-static COUNTERS: [Counters; 2] = [Counters::new(), Counters::new()];
+static COUNTERS: [Counters; SITES] = [Counters::new(), Counters::new(), Counters::new()];
 
 impl Counters {
     const fn new() -> Self {
@@ -299,9 +633,14 @@ impl Counters {
             failed: AtomicU64::new(0),
             same: AtomicU64::new(0),
             differing: AtomicU64::new(0),
-            controls: [const { AtomicU64::new(0) }; 3],
-            controls_caught: [const { AtomicU64::new(0) }; 3],
-            skips: [const { AtomicU64::new(0) }; 5],
+            controls: [const { AtomicU64::new(0) }; CONTROLS],
+            controls_caught: [const { AtomicU64::new(0) }; CONTROLS],
+            controls_void: [const { AtomicU64::new(0) }; CONTROLS],
+            controls_failed: [const { AtomicU64::new(0) }; CONTROLS],
+            skips: [const { AtomicU64::new(0) }; SKIPS],
+            by_call: [const { [const { AtomicU64::new(0) }; 3] }; 4],
+            saves: AtomicU64::new(0),
+            saved_bytes: AtomicU64::new(0),
             outputs: AtomicU64::new(0),
             outputs_differing: AtomicU64::new(0),
             output_skips: [const { AtomicU64::new(0) }; 4],
@@ -405,36 +744,80 @@ pub fn compare_outputs(left: &[Vec<u8>], right: &[Vec<u8>]) -> (Compared, u64, u
     (verdict, pairs as u64, differing)
 }
 
-/// Records one comparison of a site's two captures, each a list of outputs
-/// ([`compare_outputs`]). `None` is a capture that produced no bytes. Off,
+/// Records one comparison of a site's two captures of a `call`, each a list
+/// of outputs ([`compare_outputs`]). `None` is a capture that produced no
+/// bytes, or one that lacks an output it must compare ([`judged`]). Off,
 /// returns at once.
 pub fn counted_outputs(
     site: Site,
+    call: Call,
     left: Option<&[Vec<u8>]>,
     right: Option<&[Vec<u8>]>,
 ) -> Option<Compared> {
     if !on() {
         return None;
     }
-    count_outputs_on(site, left, right)
+    count_outputs_on(site, call, left, right)
 }
 
 fn count_outputs_on(
     site: Site,
+    call: Call,
     left: Option<&[Vec<u8>]>,
     right: Option<&[Vec<u8>]>,
 ) -> Option<Compared> {
+    let c = &COUNTERS[site.index()];
     let outcome = match (left, right) {
         (Some(left), Some(right)) => {
             let (verdict, pairs, differing) = compare_outputs(left, right);
-            let c = &COUNTERS[site.index()];
             c.outputs.fetch_add(pairs, Relaxed);
             c.outputs_differing.fetch_add(differing, Relaxed);
             Some(verdict)
         }
         _ => None,
     };
+    if let Some(outcome) = outcome {
+        let by = &c.by_call[call.slot()];
+        by[0].fetch_add(1, Relaxed);
+        by[if outcome == Compared::Same { 1 } else { 2 }].fetch_add(1, Relaxed);
+    }
     tally(site, outcome)
+}
+
+/// Counts one save of a call's targets at `site` that copied `bytes`. Off,
+/// does nothing.
+pub fn note_save(site: Site, bytes: u64) {
+    if on() {
+        let c = &COUNTERS[site.index()];
+        c.saves.fetch_add(1, Relaxed);
+        c.saved_bytes.fetch_add(bytes, Relaxed);
+    }
+}
+
+/// Records one second-run control at `site` ([`control_verdict`]): issued
+/// and caught or missed, or not issued (void, failed). Off, returns `false`.
+pub fn counted_second_control(site: Site, control: Control, outcome: ControlOutcome) -> bool {
+    if !on() {
+        return false;
+    }
+    count_second_control_on(site, control, outcome)
+}
+
+fn count_second_control_on(site: Site, control: Control, outcome: ControlOutcome) -> bool {
+    let c = &COUNTERS[site.index()];
+    let i = control.index();
+    match outcome {
+        ControlOutcome::Void => {
+            c.controls_void[i].fetch_add(1, Relaxed);
+            false
+        }
+        ControlOutcome::Failed => {
+            c.controls_failed[i].fetch_add(1, Relaxed);
+            false
+        }
+        ControlOutcome::Caught => count_control_on(site, control, Compared::Mismatch { at: 0, left: 0, right: 1 }),
+        ControlOutcome::Missed => count_control_on(site, control, Compared::Same),
+    }
 }
 
 /// Counts one comparison's verdict (`None`: the capture failed).
@@ -509,11 +892,36 @@ fn count_control_on(site: Site, control: Control, corrupted: Compared) -> bool {
     caught
 }
 
-/// Counts one presented frame and drains completed GPU readback pairs.
+/// Counts one presented frame, drains completed GPU readback pairs, and
+/// closes phase 25's picking frame and report window.
 pub fn end_frame() {
     if on() {
         FRAMES.fetch_add(1, Relaxed);
+        P25_LAST.store(P25_ORDINAL.swap(0, Relaxed), Relaxed);
         crate::v21b_readback::drain_completed(crate::host::finished());
+        if is_armed(Site::P25) {
+            report_p25_window(Instant::now());
+        }
+    }
+}
+
+/// Seconds per phase 25 report line (V5's and V6's lines come from the
+/// `v21b-report` thread at the same rate).
+const P25_REPORT_SECS: u64 = 30;
+
+/// Prints phase 25's line once per [`P25_REPORT_SECS`] (from the frame end,
+/// as it has no hook thread of its own).
+fn report_p25_window(now: Instant) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        None => *last = Some(now),
+        Some(at) if now.duration_since(at) >= Duration::from_secs(P25_REPORT_SECS) => {
+            *last = Some(now);
+            drop(last);
+            report(Site::P25);
+        }
+        Some(_) => {}
     }
 }
 
@@ -529,6 +937,8 @@ pub fn reset(site: Site) {
         &c.differing,
         &c.outputs,
         &c.outputs_differing,
+        &c.saves,
+        &c.saved_bytes,
     ] {
         a.store(0, Relaxed);
     }
@@ -536,8 +946,11 @@ pub fn reset(site: Site) {
         .controls
         .iter()
         .chain(c.controls_caught.iter())
+        .chain(c.controls_void.iter())
+        .chain(c.controls_failed.iter())
         .chain(c.skips.iter())
         .chain(c.output_skips.iter())
+        .chain(c.by_call.iter().flatten())
     {
         a.store(0, Relaxed);
     }
@@ -552,39 +965,58 @@ fn output_skip_summary(site: Site) -> String {
 
 fn skip_summary(site: Site) -> String {
     let c = &COUNTERS[site.index()];
-    [
-        SkipReason::NoOutput,
-        SkipReason::SizeOutOfRange,
-        SkipReason::QueueFull,
-        SkipReason::AllocFailed,
-        SkipReason::MapFailed,
-    ]
-    .map(|r| format!("{} {}", r.word(), c.skips[r.index()].load(Relaxed)))
-    .join(", ")
+    SkipReason::ALL
+        .map(|r| format!("{} {}", r.word(), c.skips[r.index()].load(Relaxed)))
+        .join(", ")
 }
 
-/// Each site's controls, caught/issued per kind, for the report line.
+/// The compared pairs by call kind, `kind compared/same/differing`.
+fn call_summary(site: Site) -> String {
+    let c = &COUNTERS[site.index()];
+    CALL_WORDS
+        .iter()
+        .zip(&c.by_call)
+        .map(|(word, by)| format!("{word} {}/{}/{}", by[0].load(Relaxed), by[1].load(Relaxed), by[2].load(Relaxed)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Each site's controls, caught/issued per kind, for the report line; the
+/// second-run controls also say how many were not issued (void: the call
+/// wrote nothing; failed: a capture produced no bytes).
 ///
 /// V6's rule is "each control caught", so the line names each kind separately:
 /// a bare total ("caught 2") cannot say *which* of the three failed, which is
 /// the one thing a person reading the log needs.
 fn control_summary(site: Site) -> String {
     let c = &COUNTERS[site.index()];
-    [
-        Control::WrongOutput,
-        Control::WrongTexel,
-        Control::WrongConstant,
-    ]
-    .map(|control| {
-        let i = control.index();
-        format!(
-            "{} {}/{}",
-            control.word(),
-            c.controls_caught[i].load(Relaxed),
-            c.controls[i].load(Relaxed)
-        )
-    })
-    .join(", ")
+    Control::ALL
+        .map(|control| {
+            let i = control.index();
+            let mut text = format!(
+                "{} {}/{}",
+                control.word(),
+                c.controls_caught[i].load(Relaxed),
+                c.controls[i].load(Relaxed)
+            );
+            if control.on_second_run() {
+                text += &format!(
+                    " (void {}, failed {})",
+                    c.controls_void[i].load(Relaxed),
+                    c.controls_failed[i].load(Relaxed)
+                );
+            }
+            text
+        })
+        .join(", ")
+}
+
+/// The save line: saves, and the bytes one copies on average (a restore
+/// copies as many again).
+fn save_summary(site: Site) -> String {
+    let c = &COUNTERS[site.index()];
+    let (saves, bytes) = (c.saves.load(Relaxed), c.saved_bytes.load(Relaxed));
+    format!("saves {saves}, {} bytes a save", bytes.checked_div(saves).unwrap_or(0))
 }
 
 /// The acceptance line (our own `v21b compare` shape) for one site, when its
@@ -607,6 +1039,8 @@ pub fn report(site: Site) {
     let caught: u64 = c.controls_caught.iter().map(|a| a.load(Relaxed)).sum();
     let each = control_summary(site);
     let skips = skip_summary(site);
+    let by_call = call_summary(site);
+    let saved = save_summary(site);
     let (outputs, outputs_differing) = (c.outputs.load(Relaxed), c.outputs_differing.load(Relaxed));
     let outputs_skipped = output_skip_summary(site);
     // `compared` is the pairs actually compared (both runs produced bytes), the
@@ -628,7 +1062,7 @@ pub fn report(site: Site) {
         outputs,
         outputs_differing,
         frames,
-        "v21b compare: {} compare: hook_calls {}, reached {}, issued {}, compared {}, same {}, differing {}, failed {}; controls {}, caught {} ({}); outputs {}, outputs differing {}, outputs skipped ({}); skips ({}); over {} frames",
+        "v21b compare: {} compare: hook_calls {}, reached {}, issued {}, compared {}, same {}, differing {}, failed {}; by call compared/same/differing ({}); controls {}, caught {} ({}); outputs {}, outputs differing {}, outputs skipped ({}); skips ({}); {}; over {} frames",
         site.word(),
         hook_calls,
         reached,
@@ -637,6 +1071,7 @@ pub fn report(site: Site) {
         same,
         differing,
         failed,
+        by_call,
         controls,
         caught,
         each,
@@ -644,6 +1079,7 @@ pub fn report(site: Site) {
         outputs_differing,
         outputs_skipped,
         skips,
+        saved,
         frames,
     );
 }
@@ -658,8 +1094,8 @@ pub enum PassRun {
     Second,
 }
 
-static ARMED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-static NEXT_CALL_SEQ: [AtomicU64; 2] = [AtomicU64::new(1), AtomicU64::new(1)];
+static ARMED: [AtomicBool; SITES] = [const { AtomicBool::new(false) }; SITES];
+static NEXT_CALL_SEQ: [AtomicU64; SITES] = [const { AtomicU64::new(1) }; SITES];
 
 thread_local! {
     static ACTIVE_RUN: Cell<Option<(Site, PassRun, u64)>> = const { Cell::new(None) };
@@ -720,6 +1156,127 @@ fn leave_run_on() {
 #[inline]
 pub fn active_run() -> Option<(Site, PassRun, u64)> {
     ACTIVE_RUN.with(Cell::get)
+}
+
+thread_local! {
+    /// The last call whose targets were saved before its first run on this
+    /// thread, and whether the save was whole: `(site, seq, ok)`.
+    static SAVED: Cell<Option<(Site, u64, bool)>> = const { Cell::new(None) };
+    /// The second-run control [`twice`] asked of the second run under way.
+    static SECOND_CONTROL: Cell<Option<Control>> = const { Cell::new(None) };
+}
+
+/// Notes that the targets of `(site, seq)` were saved before its first run
+/// (`ok`), or that a save was needed and not made (`!ok`).
+pub fn note_saved(site: Site, seq: u64, ok: bool) {
+    SAVED.with(|c| c.set(Some((site, seq, ok))));
+}
+
+/// Whether the targets of `(site, seq)` were saved, whole, on this thread.
+pub fn saved(site: Site, seq: u64) -> bool {
+    SAVED.with(Cell::get) == Some((site, seq, true))
+}
+
+/// Whether a save was needed for `(site, seq)` and not made: the second run
+/// cannot start from the first's bytes.
+pub fn save_missing(site: Site, seq: u64) -> bool {
+    SAVED.with(Cell::get) == Some((site, seq, false))
+}
+
+/// The second-run control asked of the second run under way on this thread
+/// ([`twice`]), if any.
+pub fn second_control() -> Option<Control> {
+    SECOND_CONTROL.with(Cell::get)
+}
+
+/// The switch that turns the save and the restore off at phase 25's site,
+/// for the cross-check: with it on, a depth-writing call must differ.
+pub const NO_RESTORE_SWITCH: &str = "LARP_V42_NO_RESTORE";
+
+/// Whether the save and the restore are off (`LARP_V42_NO_RESTORE=1`).
+pub fn no_restore() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_is_on(std::env::var_os(NO_RESTORE_SWITCH).as_deref()))
+}
+
+/// Eligible calls in phase 25 this frame, and last frame ([`pick_now`]).
+static P25_ORDINAL: AtomicU64 = AtomicU64::new(0);
+static P25_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// Arms phase 25's site once, on its first eligible call: on only with the
+/// comparator on and E28's phase tag tracking phases (`LARP_E28_PHASE_TAG=1`
+/// or `LARP_E28_PROBE=1`). Says once which.
+fn p25_armed() -> bool {
+    static ARMED_ONCE: OnceLock<bool> = OnceLock::new();
+    *ARMED_ONCE.get_or_init(|| {
+        let tagged = crate::e28::phase_tracking_active();
+        if tagged {
+            set_armed(Site::P25, true);
+            tracing::info!(
+                site = "p25",
+                restore = !no_restore(),
+                "v21b compare: armed at phase 25 (E28's phase tag), one depth-writing mesh or indirect call a frame, larp's path twice"
+            );
+        } else {
+            tracing::info!(
+                "v21b compare: site=p25 armed=no ({} is not 1: phase 25 is not tagged)",
+                crate::e28::PHASE_TAG_SWITCH
+            );
+        }
+        tagged
+    })
+}
+
+/// Phase 25's site (V42): whether this call is the one compared this frame,
+/// and its call sequence number if so. Eligible: a graphics `call` that
+/// writes its depth target (`writes_depth`), recorded inside phase 25, not
+/// itself inside a compared run. Off, returns at once.
+#[inline]
+pub fn p25_pick(writes_depth: bool, call: Call) -> Option<u64> {
+    if !on() {
+        return None;
+    }
+    p25_pick_on(writes_depth, call)
+}
+
+fn p25_pick_on(writes_depth: bool, call: Call) -> Option<u64> {
+    if !writes_depth || !call.graphics() || active_run().is_some() || !p25_armed() {
+        return None;
+    }
+    if !crate::e28::current_phase().is_some_and(is_phase_25) {
+        return None;
+    }
+    let n = P25_ORDINAL.fetch_add(1, Relaxed);
+    if !pick_now(n, FRAMES.load(Relaxed), P25_LAST.load(Relaxed)) {
+        return None;
+    }
+    note_hook_call(Site::P25);
+    Some(next_call_seq(Site::P25))
+}
+
+/// Runs a picked call of phase 25 twice by larp's own path, as V6's hook runs
+/// its draw twice: `run(true)` records the call; `run(false)` records what a
+/// recorder that draws nothing would (the restore and the capture, no call).
+/// The second run takes the control [`control_for`] names when the first
+/// run's save was whole; else it is a plain comparison. Returns the result of
+/// the last run that recorded the call.
+pub fn twice<R>(seq: u64, mut run: impl FnMut(bool) -> R) -> R {
+    let site = Site::P25;
+    enter_run_on(site, PassRun::First, seq);
+    let first = run(true);
+    leave_run_on();
+    let control = if saved(site, seq) { control_for(seq) } else { None };
+    SECOND_CONTROL.with(|c| c.set(control));
+    enter_run_on(site, PassRun::Second, seq);
+    let result = if control == Some(Control::SkippedDraw) {
+        let _ = run(false);
+        first
+    } else {
+        run(true)
+    };
+    leave_run_on();
+    SECOND_CONTROL.with(|c| c.set(None));
+    result
 }
 
 /// Exercises all three V6 deliberate-error control slots (`WrongOutput`,
@@ -884,7 +1441,7 @@ struct PendingCapture<T> {
 #[derive(Debug)]
 pub struct PairQueue<T> {
     pending: Vec<PendingCapture<T>>,
-    first_ready: [VecDeque<(u64, Option<T>)>; 2],
+    first_ready: [VecDeque<(u64, Option<T>)>; SITES],
 }
 
 impl<T> Default for PairQueue<T> {
@@ -898,7 +1455,7 @@ impl<T> PairQueue<T> {
     pub const fn new() -> Self {
         Self {
             pending: Vec::new(),
-            first_ready: [VecDeque::new(), VecDeque::new()],
+            first_ready: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
         }
     }
 
@@ -1166,7 +1723,7 @@ mod tests {
         count_control_on(Site::V5, Control::WrongConstant, diff);
         assert_eq!(
             control_summary(Site::V5),
-            "output 1/1, texel 0/1, constant 1/1"
+            "output 1/1, texel 0/1, constant 1/1, depth_func 0/0 (void 0, failed 0), skipped_draw 0/0 (void 0, failed 0)"
         );
         reset(Site::V5);
     }
@@ -1193,8 +1750,8 @@ mod tests {
         let c = &COUNTERS[Site::V5.index()];
         let issued: Vec<u64> = c.controls.iter().map(|a| a.load(Relaxed)).collect();
         let caught: Vec<u64> = c.controls_caught.iter().map(|a| a.load(Relaxed)).collect();
-        assert_eq!(issued, vec![1, 1, 1], "one issued per kind");
-        assert_eq!(caught, vec![1, 0, 1], "texel was the one not caught");
+        assert_eq!(issued, vec![1, 1, 1, 0, 0], "one issued per kind");
+        assert_eq!(caught, vec![1, 0, 1, 0, 0], "texel was the one not caught");
         // The other half of the change: reset must zero all six slots. Without
         // this a `reset` that drops the trailing slots (say `.take(1)` on the
         // chain) passes every test, and the next window's line carries stale
@@ -1207,7 +1764,7 @@ mod tests {
             .chain(c.controls_caught.iter())
             .map(|a| a.load(Relaxed))
             .collect();
-        assert_eq!(after, vec![0; 6], "reset zeroes every control slot");
+        assert_eq!(after, vec![0; 2 * CONTROLS], "reset zeroes every control slot");
         // And the per-site split: a V5 count must leave V6's slots alone.
         let v6 = &COUNTERS[Site::V6.index()];
         let v6_before: Vec<u64> = v6
@@ -1323,12 +1880,12 @@ mod tests {
         assert!(run_controls_on(Site::V5, b"hello-pass"));
         assert_eq!(
             control_summary(Site::V5),
-            "output 1/1, texel 1/1, constant 1/1"
+            "output 1/1, texel 1/1, constant 1/1, depth_func 0/0 (void 0, failed 0), skipped_draw 0/0 (void 0, failed 0)"
         );
         assert!(run_controls_on(Site::V5, b""));
         assert_eq!(
             control_summary(Site::V5),
-            "output 2/2, texel 2/2, constant 2/2"
+            "output 2/2, texel 2/2, constant 2/2, depth_func 0/0 (void 0, failed 0), skipped_draw 0/0 (void 0, failed 0)"
         );
         reset(Site::V5);
     }
@@ -1466,5 +2023,253 @@ mod tests {
         q.mark_submitted(last_seq, last_seq);
         let pairs = q.drain_ready(1);
         assert_eq!(pairs, vec![(Site::V5, Some(1), Some(1))]);
+    }
+
+    // V42 (moesuito-dev/porto#745): the pure parts of the depth-tested
+    // comparison and the mesh and indirect captures.
+
+    #[test]
+    fn a_save_is_needed_for_a_depth_write_or_an_unknown_cover() {
+        // A call that writes its depth target, of any graphics kind.
+        for call in [Call::Draw, Call::Mesh, Call::Indirect(0), Call::Indirect(1), Call::Indirect(10)] {
+            assert!(needs_save(call, true, 0), "{call:?} with depth");
+            assert!(needs_save(call, true, 2), "{call:?} with depth and colour");
+        }
+        // Colour without depth: a mesh or indirect call's cover is not known,
+        // V6's plain draw covers its target (V21d's poison checks it).
+        assert!(needs_save(Call::Mesh, false, 1));
+        assert!(needs_save(Call::Indirect(0), false, 1));
+        assert!(!needs_save(Call::Draw, false, 1));
+        // Nothing bound, or a compute call: nothing to save.
+        assert!(!needs_save(Call::Mesh, false, 0));
+        assert!(!needs_save(Call::Dispatch, true, 1));
+        assert!(!needs_save(Call::Indirect(2), true, 1));
+        assert!(!needs_save(Call::Indirect(7), true, 1));
+    }
+
+    #[test]
+    fn each_call_kind_takes_its_capture() {
+        let compute = Capture { compute: true, colour: false, depth: false };
+        let graphics = Capture { compute: false, colour: true, depth: true };
+        assert_eq!(Call::Dispatch.capture(), compute);
+        assert_eq!(Call::Draw.capture(), graphics);
+        assert_eq!(Call::Mesh.capture(), graphics);
+        assert_eq!(Call::Indirect(0).capture(), graphics, "indirect draw");
+        assert_eq!(Call::Indirect(1).capture(), graphics, "indirect indexed draw");
+        assert_eq!(Call::Indirect(10).capture(), graphics, "indirect mesh dispatch");
+        // A compute-kind indirect execution is captured as a dispatch.
+        assert_eq!(Call::Indirect(2).capture(), compute, "indirect dispatch");
+        // Counted by kind: an indirect dispatch with the dispatches.
+        assert_eq!(Call::Indirect(2).slot(), Call::Dispatch.slot());
+        assert_eq!(Call::Indirect(10).slot(), Call::Indirect(0).slot());
+        assert_ne!(Call::Mesh.slot(), Call::Indirect(10).slot());
+        // Only graphics calls are picked at phase 25's site.
+        assert!(Call::Indirect(10).graphics() && Call::Mesh.graphics());
+        assert!(!Call::Indirect(2).graphics() && !Call::Dispatch.graphics());
+    }
+
+    #[test]
+    fn a_save_pairs_with_the_restore_of_the_same_call_only() {
+        note_saved(Site::P25, 7, true);
+        assert!(saved(Site::P25, 7));
+        assert!(!saved(Site::P25, 8), "another call's second run finds no save");
+        assert!(!saved(Site::V6, 7), "nor another site's");
+        assert!(!save_missing(Site::P25, 7));
+        note_saved(Site::P25, 8, false);
+        assert!(!saved(Site::P25, 7), "a later save replaces the earlier");
+        assert!(save_missing(Site::P25, 8));
+        SAVED.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn twice_runs_the_call_twice_and_skips_only_a_saved_control_call() {
+        // Seq 1 takes the skipped-draw control, 3 the depth-func one, 2 none.
+        assert_eq!(control_for(1), Some(Control::SkippedDraw));
+        assert_eq!(control_for(3), Some(Control::WrongDepthFunc));
+        assert_eq!(control_for(2), None);
+        assert_eq!(control_for(4), None);
+        for (seq, save, expect, control) in [
+            (2u64, true, vec![true, true], None),
+            (1, true, vec![true, false], Some(Control::SkippedDraw)),
+            // Without a whole save no control: the restore is what makes it fair.
+            (1, false, vec![true, true], None),
+            (3, true, vec![true, true], Some(Control::WrongDepthFunc)),
+        ] {
+            let mut runs = Vec::new();
+            let result = twice(seq, |draw| {
+                let (site, run, at) = active_run().expect("inside a compared run");
+                assert_eq!((site, at), (Site::P25, seq));
+                if run == PassRun::First {
+                    assert_eq!(second_control(), None);
+                    note_saved(Site::P25, seq, save);
+                } else {
+                    assert_eq!(second_control(), control, "seq {seq}");
+                }
+                runs.push(draw);
+                runs.len()
+            });
+            assert_eq!(runs, expect, "seq {seq}, saved {save}");
+            // The result is the last run that recorded the call.
+            assert_eq!(result, if expect[1] { 2 } else { 1 });
+            assert_eq!(active_run(), None);
+            assert_eq!(second_control(), None);
+        }
+        SAVED.with(|c| c.set(None));
+    }
+
+    #[test]
+    fn the_second_run_controls_are_caught_only_when_they_differ() {
+        let first = vec![b"colour".to_vec(), b"depth-after".to_vec()];
+        let same = first.clone();
+        let other = vec![b"colour".to_vec(), b"depth-saved".to_vec()];
+        let (after, saved) = (b"depth-after".as_slice(), b"depth-saved".as_slice());
+        assert_eq!(control_verdict(Some(first.as_slice()), Some(other.as_slice()), Some(after), Some(saved)), ControlOutcome::Caught);
+        assert_eq!(control_verdict(Some(first.as_slice()), Some(same.as_slice()), Some(after), Some(saved)), ControlOutcome::Missed);
+        // The first run left its depth as saved: the call wrote nothing.
+        assert_eq!(control_verdict(Some(first.as_slice()), Some(other.as_slice()), Some(saved), Some(saved)), ControlOutcome::Void);
+        assert_eq!(control_verdict(None, Some(other.as_slice()), Some(after), Some(saved)), ControlOutcome::Failed);
+        assert_eq!(control_verdict(Some(first.as_slice()), Some(other.as_slice()), Some(after), None), ControlOutcome::Failed);
+
+        let _g = counter_lock();
+        reset(Site::P25);
+        assert!(count_second_control_on(Site::P25, Control::WrongDepthFunc, ControlOutcome::Caught));
+        assert!(!count_second_control_on(Site::P25, Control::SkippedDraw, ControlOutcome::Missed));
+        assert!(!count_second_control_on(Site::P25, Control::SkippedDraw, ControlOutcome::Void));
+        assert!(!count_second_control_on(Site::P25, Control::WrongDepthFunc, ControlOutcome::Failed));
+        assert!(count_second_control_on(Site::P25, Control::SkippedDraw, ControlOutcome::Caught));
+        assert_eq!(
+            control_summary(Site::P25),
+            "output 0/0, texel 0/0, constant 0/0, depth_func 1/1 (void 0, failed 1), skipped_draw 1/2 (void 1, failed 0)"
+        );
+        reset(Site::P25);
+        assert_eq!(
+            control_summary(Site::P25),
+            "output 0/0, texel 0/0, constant 0/0, depth_func 0/0 (void 0, failed 0), skipped_draw 0/0 (void 0, failed 0)"
+        );
+    }
+
+    #[test]
+    fn a_skipped_depth_output_never_counts_as_same() {
+        let outputs = vec![b"colour".to_vec()];
+        assert_eq!(judged(Some(outputs.as_slice()), false), Some(outputs.as_slice()));
+        assert_eq!(judged(Some(outputs.as_slice()), true), None);
+        let _g = counter_lock();
+        reset(Site::P25);
+        // Both runs read the colour the same, and neither read its depth.
+        let left = judged(Some(outputs.as_slice()), true);
+        let right = judged(Some(outputs.as_slice()), true);
+        assert_eq!(count_outputs_on(Site::P25, Call::Mesh, left, right), None);
+        let (issued, failed, same, differing, ..) = snap(Site::P25);
+        assert_eq!((issued, failed, same, differing), (1, 1, 0, 0), "failed, not same");
+        assert_eq!(call_summary(Site::P25), "dispatch 0/0/0, draw 0/0/0, mesh 0/0/0, indirect 0/0/0");
+        reset(Site::P25);
+    }
+
+    #[test]
+    fn the_report_line_counts_by_call_kind_and_saves() {
+        let _g = counter_lock();
+        reset(Site::P25);
+        let a = vec![b"abcd".to_vec()];
+        let b = vec![b"abXd".to_vec()];
+        count_outputs_on(Site::P25, Call::Mesh, Some(a.as_slice()), Some(a.as_slice()));
+        count_outputs_on(Site::P25, Call::Indirect(10), Some(a.as_slice()), Some(b.as_slice()));
+        count_outputs_on(Site::P25, Call::Indirect(1), Some(a.as_slice()), Some(a.as_slice()));
+        count_outputs_on(Site::P25, Call::Indirect(2), Some(a.as_slice()), Some(a.as_slice()));
+        assert_eq!(call_summary(Site::P25), "dispatch 1/1/0, draw 0/0/0, mesh 1/1/0, indirect 2/1/1");
+        COUNTERS[Site::P25.index()].saves.fetch_add(2, Relaxed);
+        COUNTERS[Site::P25.index()].saved_bytes.fetch_add(3 << 20, Relaxed);
+        assert_eq!(save_summary(Site::P25), "saves 2, 1572864 bytes a save");
+        assert!(skip_summary(Site::P25).ends_with("save_fail 0, depth_not_read 0"));
+        reset(Site::P25);
+        assert_eq!(save_summary(Site::P25), "saves 0, 0 bytes a save");
+        assert_eq!(call_summary(Site::P25), "dispatch 0/0/0, draw 0/0/0, mesh 0/0/0, indirect 0/0/0");
+    }
+
+    #[test]
+    fn the_wrong_depth_func_is_the_reversed_comparison() {
+        for f in 1..=8 {
+            let wrong = wrong_depth_func(f).expect("one of D3D12's eight");
+            assert_ne!(wrong, f, "{f} must change");
+            assert_eq!(wrong_depth_func(wrong), Some(f), "{f} reverses back");
+        }
+        assert_eq!(wrong_depth_func(2), Some(5), "LESS to GREATER");
+        assert_eq!(wrong_depth_func(7), Some(4), "GREATER_EQUAL to LESS_EQUAL");
+        assert_eq!(wrong_depth_func(0), None);
+        assert_eq!(wrong_depth_func(9), None);
+    }
+
+    #[test]
+    fn a_view_names_its_subresources_and_every_depth_plane() {
+        // A cascade: slice 2 of a 4-slice array with one mip, depth only.
+        let cascade = ViewShape::Texture2DArray { mip: 0, first: 2, count: 1, plane: 0 };
+        assert_eq!(view_subresources(cascade, 1, 4, 1, true), Some((vec![2], [0, 1, 2, 1, 0, 1])));
+        // The same view of a depth-stencil format: both planes.
+        assert_eq!(view_subresources(cascade, 1, 4, 2, true), Some((vec![2, 6], [0, 1, 2, 1, 0, 2])));
+        // Mip 1 of a 2D texture with 3 mips.
+        let mip1 = ViewShape::Texture2D { mip: 1, plane: 0 };
+        assert_eq!(view_subresources(mip1, 3, 1, 1, true), Some((vec![1], [1, 1, 0, 1, 0, 1])));
+        // No description: the first subresource (both planes for depth).
+        assert_eq!(view_subresources(ViewShape::Whole, 1, 1, 2, true), Some((vec![0, 1], [0, 1, 0, 1, 0, 2])));
+        // A colour view takes only its own plane.
+        assert_eq!(view_subresources(ViewShape::Whole, 1, 1, 1, false), Some((vec![0], [0, 1, 0, 1, 0, 1])));
+        // "To the end" of the array.
+        let rest = ViewShape::Texture2DArray { mip: 0, first: 1, count: u32::MAX, plane: 0 };
+        assert_eq!(view_subresources(rest, 1, 3, 1, true), Some((vec![1, 2], [0, 1, 1, 2, 0, 1])));
+        // Outside the texture, or a shape not handled: nothing.
+        assert_eq!(view_subresources(ViewShape::Texture2D { mip: 3, plane: 0 }, 3, 1, 1, true), None);
+        let past = ViewShape::Texture2DArray { mip: 0, first: 3, count: 2, plane: 0 };
+        assert_eq!(view_subresources(past, 1, 4, 1, true), None);
+        assert_eq!(view_subresources(ViewShape::Other, 1, 1, 1, true), None);
+        // Planes by format: D32_FLOAT one, D24_UNORM_S8_UINT and D32_FLOAT_S8X24_UINT two.
+        assert_eq!(format_planes(40), 1);
+        assert_eq!(format_planes(45), 2);
+        assert_eq!(format_planes(20), 2);
+        assert_eq!(format_planes(39), 1);
+    }
+
+    #[test]
+    fn one_call_a_frame_is_picked_and_the_pick_walks_the_phase() {
+        // With 10 eligible calls last frame, frame 13 compares the fourth.
+        let picked: Vec<u64> = (0..10).filter(|&n| pick_now(n, 13, 10)).collect();
+        assert_eq!(picked, vec![3]);
+        // Over 10 frames each of the 10 calls is compared once.
+        let mut seen: Vec<u64> = (0..10u64).flat_map(|f| (0..10).filter(move |&n| pick_now(n, f, 10))).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..10).collect::<Vec<_>>());
+        // No count yet (the first frame): the first call.
+        assert!(pick_now(0, 5, 0));
+        assert!(!pick_now(1, 5, 0));
+        assert!(is_phase_25("phase 25: cascade shadows 2"));
+        assert!(is_phase_25("phase 25"));
+        assert!(!is_phase_25("phase 250: other"));
+        assert!(!is_phase_25("phase 2: lighting"));
+    }
+
+    #[test]
+    fn phase_25_picks_nothing_with_the_comparator_off_or_inside_a_run() {
+        // The switch is off in tests: nothing is picked, counted or armed.
+        assert!(!on());
+        assert_eq!(p25_pick(true, Call::Mesh), None);
+        assert!(!is_armed(Site::P25));
+        // Inside a compared run (the second call of `twice`), nothing either.
+        enter_run_on(Site::P25, PassRun::First, 1);
+        assert_eq!(p25_pick_on(true, Call::Mesh), None);
+        leave_run_on();
+        // Nor a call that does not write depth, or a compute one.
+        assert_eq!(p25_pick_on(false, Call::Mesh), None);
+        assert_eq!(p25_pick_on(true, Call::Indirect(2)), None);
+    }
+
+    #[test]
+    fn the_third_site_has_its_own_slots() {
+        assert_eq!(Site::P25.index(), SITES - 1);
+        assert_eq!(Site::P25.word(), "p25");
+        assert_eq!(Site::P25.rva(), None, "phase 25's site is the phase, not an address");
+        assert!(!arm_with(true, Site::P25, Site::P25.rva()));
+        let mut q: PairQueue<u8> = PairQueue::new();
+        assert!(q.push(1, Site::P25, PassRun::First, 1, Some(1)));
+        assert!(q.push(1, Site::P25, PassRun::Second, 1, Some(2)));
+        q.mark_submitted(1, 1);
+        assert_eq!(q.drain_ready(1), vec![(Site::P25, Some(1), Some(2))]);
     }
 }

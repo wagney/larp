@@ -1002,7 +1002,7 @@ impl crate::draw::State {
             list.v21d_draws.record();
             LANDED.with(|c| c.set(true));
             if compare {
-                crate::v21b_readback::capture_after(list, Vec::new, &targets);
+                crate::v21b_readback::capture_after(list, Vec::new, &targets, None, crate::v21b::Call::Draw);
             }
             Ok(())
         })
