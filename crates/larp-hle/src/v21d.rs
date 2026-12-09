@@ -222,6 +222,32 @@ fn flush_and_record(ctx: u64, d: &Direct) -> Result<(), Refusal> {
     direct::checked(direct::draw(d))
 }
 
+/// Which path a compare call (V21b armed) ends on, after larp's path ran first. // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+enum CompareArm { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    /// The recorder drew: `first` is returned, nothing runs again. // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    Recorded, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    /// The recorder panicked after its draw landed: the target holds that // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    /// draw, so larp's path must not draw a third time. // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    Landed, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    /// The target was cleared to the poison colour and nothing drew on it: // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    /// larp's path draws once more to restore it. // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    Poisoned, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    /// Refused before the target was touched: it still holds `first`'s output. // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    Untouched, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+} // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+
+/// The compare arm from the recorder's outcome and this call's marks (cleared // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+/// at the call's start, so they are never an earlier call's). // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+fn compare_arm(recorded: bool, landed: bool, poisoned: bool) -> CompareArm { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    match (recorded, landed, poisoned) { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        (true, _, _) => CompareArm::Recorded, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        (false, true, _) => CompareArm::Landed, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        (false, false, true) => CompareArm::Poisoned, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        (false, false, false) => CompareArm::Untouched, // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    } // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+} // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+
 /// `LARP_V21D_PASS=direct`: the draw recorded in place of the original's; any
 /// refusal runs the original. With V21b's comparator armed, larp's path runs
 /// first and the recorder second, both captured.
@@ -247,6 +273,7 @@ fn direct_call(ctx: u64, vertices: u32, start_vertex: u32, original: DrawThunk) 
             v21b::leave_run();
             outcome.map(|()| ns)
         });
+        let arm = compare_arm(recorded.is_ok(), direct::landed(), direct::poisoned()); // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
         return match recorded {
             Ok(ns) => {
                 direct::note_recorded(read_ns + ns);
@@ -254,14 +281,14 @@ fn direct_call(ctx: u64, vertices: u32, start_vertex: u32, original: DrawThunk) 
             }
             // The draw landed (a panic after it): the target holds the recorded
             // draw, so larp's path must not draw a third time.
-            Err(_) if direct::landed() => {
+            Err(_) if arm == CompareArm::Landed => { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
                 direct::note_refused(Refusal::Why("panicked after the draw"), true);
                 first
             }
             // The target was cleared to the poison colour and nothing drew on it:
             // larp's path draws once more to restore it (compare refuses a
             // pipeline that blends or reads its target, so this draw is whole).
-            Err(why) if direct::poisoned() => {
+            Err(why) if arm == CompareArm::Poisoned => { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
                 direct::note_refused(why, true);
                 original(ctx, vertices, start_vertex)
             }
@@ -311,6 +338,71 @@ fn direct_call(ctx: u64, vertices: u32, start_vertex: u32, original: DrawThunk) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU32;
+
+    /// The tests below arm V21b's V6 flag, a global: one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+    static ORIGINAL_CALLS: AtomicU32 = AtomicU32::new(0);
+    const ORIGINAL_RESULT: u64 = 0x5eed;
+
+    extern "system" fn counted_original(_ctx: u64, _vertices: u32, _start: u32) -> u64 {
+        ORIGINAL_CALLS.fetch_add(1, Ordering::SeqCst);
+        ORIGINAL_RESULT
+    }
+
+    /// A call whose context cannot be read: refused before the callback.
+    fn refused_call(compare: bool) -> (u64, u32) {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        ORIGINAL_CALLS.store(0, Ordering::SeqCst);
+        v21b::set_armed(Site::V6, compare);
+        let result = direct_call(0, 3, 0, counted_original);
+        v21b::set_armed(Site::V6, false);
+        (result, ORIGINAL_CALLS.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn under_compare_a_refusal_before_the_clear_keeps_the_first_run() {
+        // The first run drew; the target was never touched, so no second draw.
+        assert_eq!(refused_call(true), (ORIGINAL_RESULT, 1));
+    }
+
+    #[test]
+    fn without_compare_a_refusal_runs_larps_path_once() {
+        assert_eq!(refused_call(false), (ORIGINAL_RESULT, 1));
+    }
+
+    #[test] // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    fn the_compare_arm_follows_the_outcome_then_landed_then_poisoned() { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        use CompareArm::*; // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        // Every input: recorded wins, then a landed draw, then a poisoned target. // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        for landed in [false, true] { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+            for poisoned in [false, true] { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+                assert_eq!(compare_arm(true, landed, poisoned), Recorded); // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+            } // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        } // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        for poisoned in [false, true] { // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+            assert_eq!(compare_arm(false, true, poisoned), Landed); // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        } // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        // The refusal after the clear on a poisoned target (#75's case). The arm // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        // is tested here; its extra draw (the original once more) is not: the // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        // accepted untested gap (review round 2, orchestrator). // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        assert_eq!(compare_arm(false, false, true), Poisoned); // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        // A refusal before the target was touched keeps the first run. // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+        assert_eq!(compare_arm(false, false, false), Untouched); // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+    } // porto: larp#98 the compare arm chosen by a pure function (orchestrator)
+
+    #[test]
+    fn a_call_starts_with_no_mark_from_the_last_one() {
+        // A previous call left its target poisoned. `direct_call` clears the
+        // marks before anything can fail, so this call's refusal (before the
+        // draw) keeps the first run: without the clear, the poisoned arm runs
+        // larp's path a second time (count 2).
+        direct::set_marks(false, true);
+        assert_eq!(refused_call(true), (ORIGINAL_RESULT, 1));
+        assert!(!direct::poisoned());
+    }
 
     #[test]
     fn v6_expected_call_bytes_reach_thunk() {

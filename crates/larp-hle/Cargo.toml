@@ -73,3 +73,7 @@ aftermath = ["larp-gpu/aftermath"]
 
 [lints]
 workspace = true
+
+# porto: larp#98 the tests seed V21d's marks (`v21d_direct::set_marks`, test-util only).
+[dev-dependencies]
+larp-gpu = { workspace = true, features = ["test-util"] }

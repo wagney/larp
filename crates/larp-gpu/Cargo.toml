@@ -55,6 +55,8 @@ larp-shader = { workspace = true, features = ["host"] }
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
+# porto: larp#98 test-only helpers other crates' tests use (`v21d_direct::set_marks`).
+test-util = []
 
 [lints]
 workspace = true

@@ -541,6 +541,15 @@ pub fn clear_marks() {
     POISONED.with(|p| p.set(false));
 }
 
+/// Sets this thread's marks as a previous call would leave them. Tests only: // porto: larp#98 test-only seed of the marks (review at eba58ac)
+/// larp-hle's tests seed a stale mark to check that a call clears it. // porto: larp#98 test-only seed of the marks (review at eba58ac)
+#[cfg(any(test, feature = "test-util"))] // porto: larp#98 compiled only for tests (review at 457c7fb9)
+#[doc(hidden)] // porto: larp#98 test-only seed of the marks (review at eba58ac)
+pub fn set_marks(landed: bool, poisoned: bool) { // porto: larp#98 test-only seed of the marks (review at eba58ac)
+    LANDED.with(|l| l.set(landed)); // porto: larp#98 test-only seed of the marks (review at eba58ac)
+    POISONED.with(|p| p.set(poisoned)); // porto: larp#98 test-only seed of the marks (review at eba58ac)
+} // porto: larp#98 test-only seed of the marks (review at eba58ac)
+
 /// Whether the last [`draw`] on this thread cleared its target to the poison
 /// colour (under V21b's comparator): the target no longer holds larp's output.
 pub fn poisoned() -> bool {
@@ -953,6 +962,15 @@ pub fn take_report_line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_marks_drops_the_last_calls_marks() {
+        LANDED.with(|l| l.set(true));
+        POISONED.with(|p| p.set(true));
+        clear_marks();
+        assert!(!landed());
+        assert!(!poisoned());
+    }
 
     #[test]
     fn a_cached_pipeline_is_kept_only_for_the_same_host_object() {
