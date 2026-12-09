@@ -507,17 +507,17 @@
         "porto.amd_only_copy.help": "Decodifica una copia nel gestore dei crash (AMD)",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",
         "porto.display_paced.help": "Ritmo di visualizzazione della generazione di fotogrammi (V27)",
-        "porto.fg_output_cap.help": "Limite di uscita della generazione di fotogrammi (V27; attivo di default)",
-        "porto.fg_pacing.help": "Ritmo della generazione di fotogrammi (attivo di default)",
+        "porto.fg_output_cap.help": "Limite di uscita della generazione di fotogrammi (V27; predefinito: attivo)",
+        "porto.fg_pacing.help": "Ritmo della generazione di fotogrammi (predefinito: attivo)",
         "porto.low_room_mb.help": "Spazio sotto i 4 GiB riservato alle richieste a 32 bit",
         "porto.mb.1024": "1024 MB",
         "porto.mb.2048": "2048 MB",
         "porto.mb.512": "512 MB",
-        "porto.off": "off",
-        "porto.on": "on",
+        "porto.off": "disattivo",
+        "porto.on": "attivo",
         "porto.page_about.porto": "Gli interruttori propri del fork. Ognuno si può disattivare, e una variabile impostata prima dell'avvio ha la precedenza.",
         "porto.section.porto": "Porto",
-        "porto.v21c_pass.help": "Registrazione nativa del primo passaggio di calcolo (V21c; attiva di default)",
-        "porto.zlib_cache.help": "Cache zlib decodificata (attiva di default; ~11 GB su disco)"
+        "porto.v21c_pass.help": "Registrazione nativa del primo passaggio di calcolo (V21c; predefinito: attiva)",
+        "porto.zlib_cache.help": "Cache zlib decodificata (predefinito: attiva; ~11 GB su disco)"
     }
 }
