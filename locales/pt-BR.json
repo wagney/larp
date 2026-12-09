@@ -223,7 +223,7 @@
         "porto.mb.512": "512 MB",
         "porto.mb.1024": "1024 MB",
         "porto.mb.2048": "2048 MB",
-        "porto.display_paced.help": "Ritmo de exibição da geração de quadros (V27; padrão ligado)",
+        "porto.display_paced.help": "Ritmo de exibição da geração de quadros (V27)",
         "porto.fg_output_cap.help": "Limite de saída da geração de quadros (V27; padrão ligado)",
         "porto.fg_pacing.help": "Ritmo da geração de quadros (padrão ligado)",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",

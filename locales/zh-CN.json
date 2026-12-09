@@ -261,7 +261,7 @@
         "porto.about.now": "立即生效。",
         "porto.amd_only_copy.help": "在崩溃处理程序中解码副本（AMD）",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",
-        "porto.display_paced.help": "帧生成显示节奏（V27；默认开启）",
+        "porto.display_paced.help": "帧生成显示节奏（V27）",
         "porto.fg_output_cap.help": "帧生成输出上限（V27；默认开启）",
         "porto.fg_pacing.help": "帧生成节拍（默认开启）",
         "porto.low_room_mb.help": "为 32 位请求保留 4 GiB 以下空间",

@@ -50,7 +50,7 @@
 //!   at the capped rate, and the title's own is never held past its slot.
 //!   (larp's pictures are one set, written again by the next frame: they
 //!   cannot be kept past it.)
-//! - behind `LARP_V27_DISPLAY_PACED` (on by default, `0` turns it off; active
+//! - behind `LARP_V27_DISPLAY_PACED` (off unless `1`; active
 //!   only with V22's pacing and V27's cap both on): GPU-completion
 //!   display spacing ([`display_paced`]), where the first generated picture is
 //!   presented immediately behind its generation list and `Shown::Kept` is
@@ -99,7 +99,7 @@ pub const SPIN: Duration = Duration::from_millis(2);
 /// How often the pacing line is written.
 const LINE_EVERY: Duration = Duration::from_secs(5);
 
-/// Whether a default-on switch (V22, V27's cap, V27's display pacing) is on
+/// Whether a default-on switch (V22, V27's cap) is on
 /// for `value`: only `0`, `off` or `false` turn it off (`porto_v16`'s helper,
 /// #63).
 fn default_on(value: Option<&str>) -> bool {
@@ -111,7 +111,8 @@ fn explicitly_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.trim().is_empty()) && default_on(value)
 }
 
-/// Whether `value` turns an off-by-default switch (V27's probe) on.
+/// Whether `value` turns an off-by-default switch (V27's probe and display
+/// pacing) on.
 fn switched_on(value: Option<&str>) -> bool {
     matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
@@ -162,10 +163,10 @@ pub fn cap_on() -> bool {
 pub fn display_paced_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = default_on(std::env::var(DISPLAY_PACED_SWITCH).ok().as_deref());
+        let on = switched_on(std::env::var(DISPLAY_PACED_SWITCH).ok().as_deref());
         if on {
             tracing::info!(
-                "frame generation display-paced (V27, {DISPLAY_PACED_SWITCH}, on by default): active when \
+                "frame generation display-paced (V27, {DISPLAY_PACED_SWITCH}, off by default, asked for): active when \
                  {SWITCH} and {CAP_SWITCH} are on"
             );
         }
@@ -937,8 +938,8 @@ mod tests {
         assert!(switched_on(Some("true")));
     }
 
-    /// V22, V27's cap and V27's display pacing: on by default (class C,
-    /// 2026-12-08), off only when asked.
+    /// V22 and V27's cap: on by default (class C, 2026-12-08), off only when
+    /// asked. V27's display pacing went back to off on 2026-12-08.
     #[test]
     fn the_fg_switches_are_on_unless_turned_off() {
         for on in [None, Some(""), Some("1"), Some(" ON "), Some("true")] {

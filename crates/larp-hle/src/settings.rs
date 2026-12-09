@@ -834,14 +834,10 @@ pub fn load(path: PathBuf) {
         );
     }
     // porto: V29 single O(n) pass over `[porto]` lines so the entry loop skips them (porto#687).
-    let porto_lines = if porto_menu::on() { porto_menu::porto_section_lines(&text) } else { Default::default() };
-    for e in file.entries() {
+    // porto: larp#100 `option_entries` leaves the `[porto]` section out, the Porto page off or on (it was skipped only when on).
+    for e in file.option_entries() { // porto: larp#100 the `[porto]` section is never an option's (V23, V29)
         // Read by `larp run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
-            continue;
-        }
-        // porto: V29 `[porto]` keys belong to `porto_menu` (loaded below, porto#687).
-        if porto_lines.contains(&e.line) {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
@@ -925,7 +921,11 @@ pub fn load(path: PathBuf) {
             let Some(value) = values.get(row.key).filter(|v| {
                 // Only a choice the row offers, so a stray line cannot set a
                 // variable to something the switch does not take.
-                row.choices.iter().any(|(c, _)| c == v)
+                let offered = row.choices.iter().any(|(c, _)| c == *v); // porto: V29 larp#106 a stray `[porto]` value is warned, not dropped silently
+                if !offered { // porto: V29 larp#106 e.g. an option's text the old `File::set` wrote there (larp#100)
+                    tracing::warn!("[porto] {} = {v} is not one of the row's choices; ignored; saving the Porto page drops it", row.key); // porto: V29 larp#106 stray `[porto]` value warned
+                } // porto: V29 larp#106 stray `[porto]` value warned
+                offered // porto: V29 larp#106 stray `[porto]` value warned
             }) else {
                 continue;
             };

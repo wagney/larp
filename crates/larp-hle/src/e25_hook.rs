@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering}; // porto: E28 return-stub addres
 
 use larp_gpu::e25::{self, WRAPPERS};
 use larp_gpu::e28; // porto: E28 seam-reach timers (LARP_E28_PROBE, off), moesuito-dev/porto#713.
+use larp_gpu::e29; // porto: E29 context read and shape census (LARP_E29_CENSUS, off), moesuito-dev/porto#717.
 use larp_loader::callhook::{self, Regs};
 
 /// Each wrapper's prologue length in the reference build: the whole
@@ -158,6 +159,11 @@ unsafe extern "C" fn e28_after(_rax: u64, slot: *mut u64) { // porto: E28
 
 unsafe extern "C" fn entered<const I: usize>(regs: *mut Regs) {
     e25::note_wrapper(I);
+    if e29::on() { // porto: E29 (LARP_E29_CENSUS, off), moesuito-dev/porto#717.
+        // SAFETY: `callhook::hook_entry` passes a valid `Regs` pointer and `rcx` is the live context.
+        let r = unsafe { &*regs }; // porto: E29
+        unsafe { e29::on_wrapper_enter(I, r.rcx, r.rdx, r.r8, r.r9) }; // porto: E29
+    } // porto: E29
     let stub = E28_AFTER_STUB.load(Ordering::Acquire); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     if stub != 0 { // porto: E28
         // SAFETY: `callhook::hook_entry` passes a valid mutable `Regs` pointer.
@@ -195,7 +201,8 @@ const BEFORE: [callhook::Before; 16] = [
 pub unsafe fn install(base: usize) {
     let e25_on = e25::on();
     let e28_on = e28::announce(); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
-    if !e25_on && !e28_on {
+    let e29_on = e29::announce(); // porto: E29 (LARP_E29_CENSUS, off), moesuito-dev/porto#717.
+    if !e25_on && !e28_on && !e29_on {
         return;
     }
     if e28_on { // porto: E28

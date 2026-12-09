@@ -455,10 +455,26 @@ fn read_shape(ctx: usize, vertices: u32, start_vertex: u32) -> Result<Shape, Rea
         topology,
         vertices,
         start_vertex,
-        // Not read yet: telling a replaced pixel shader from the program
-        // needs larp's replacement table; counted false until then.
-        replaced_shader: false,
+        // The host pipeline of the context's ready-made pipeline runs a
+        // replacement's code in some stage (V21d recorder, porto#621).
+        replaced_shader: replaced_at(ctx),
     })
+}
+
+/// Whether the ready-made pipeline the context draws with is one larp
+/// replaces a shader of (false when it cannot be told).
+fn replaced_at(ctx: usize) -> bool {
+    /// The ready-made pipeline's entry, and its pipeline (V4's pipeline group).
+    const OVERRIDE: usize = 0x12330;
+    const ENTRY_PIPELINE: usize = 0x38;
+    let Some(entry) = read::<u64>(ctx + OVERRIDE).filter(|&e| e != 0) else {
+        return false;
+    };
+    let Some(pipeline) = read::<u64>(entry as usize + ENTRY_PIPELINE).filter(|&p| p != 0) else {
+        return false;
+    };
+    crate::pipeline::host_pipeline(pipeline as crate::object::This)
+        .is_some_and(crate::v21d_direct::replaced)
 }
 
 /// One call of the site, from the hook, with the call's arguments: the

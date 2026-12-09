@@ -24,7 +24,8 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"VZLR");
 /// `magic` (4) + `path_len` (4) + `key` (48).
 const RECORD_HEAD: usize = 4 + 4 + KEY_LEN;
 const QUEUE_BYTES: u64 = 256 << 20;
-const DEFAULT_CAP_GB: u64 = 256;
+/// 32 by the maintainer's decision, 2026-12-08 (was 256); `LARP_DSTORAGE_CACHE_GB` overrides.
+const DEFAULT_CAP_GB: u64 = 32;
 const BATCH_ENTRIES: usize = 64;
 const BATCH_BYTES: usize = 4 << 20;
 
@@ -71,13 +72,19 @@ pub fn open(dstorage_cache_dir: &Path) {
     if !enabled() {
         return;
     }
-    let cap = std::env::var("LARP_DSTORAGE_CACHE_GB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
-        << 30;
+    let cap = parse_cap_bytes(std::env::var("LARP_DSTORAGE_CACHE_GB").ok().as_deref());
     let dir = dstorage_cache_dir.join(SUBDIR);
     let _ = GLOBAL_STORE.get_or_init(|| ZlibStore::open_at(dir, cap));
+}
+
+/// `LARP_DSTORAGE_CACHE_GB` in bytes, saturating. The old `<< 30` wrapped in
+/// every build, `overflow-checks` or not — bits shifted out of a `u64` are
+/// dropped, so `2^34` GB (bit 64) produced a cap of `0` and the store took
+/// nothing.
+fn parse_cap_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CAP_GB)
+        .saturating_mul(1 << 30)
 }
 
 /// Returns a lookup/store handle for a `zlib`-only DirectStorage request when
@@ -1100,5 +1107,16 @@ mod tests {
             })
             .expect("zlib-rs package entry in Cargo.lock");
         assert_eq!(version, ZLIB_RS_VERSION);
+    }
+
+    #[test]
+    fn cap_parsing_saturates_without_overflow() {
+        assert_eq!(parse_cap_bytes(None), DEFAULT_CAP_GB << 30);
+        assert_eq!(parse_cap_bytes(Some("0")), 0);
+        assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
+        assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
+        // 2^34 GB: the old `<< 30` wrapped to 0 here and the store took nothing.
+        assert_eq!(parse_cap_bytes(Some("17179869184")), u64::MAX);
+        assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
     }
 }

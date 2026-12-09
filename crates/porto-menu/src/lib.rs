@@ -74,7 +74,7 @@ pub const ROWS: &[Row] = &[
     Row {
         key: "display_paced",
         env: "LARP_V27_DISPLAY_PACED",
-        choices: &[("1", "porto.on"), ("0", "porto.off")],
+        choices: &[("0", "porto.off"), ("1", "porto.on")],
         when: When::NextStart,
         help: "porto.display_paced.help",
     },
@@ -466,7 +466,7 @@ bvh_quality = default
 
     #[test]
     fn the_fg_pacing_rows_default_to_on_and_zero_turns_them_off() {
-        for key in ["fg_pacing", "fg_output_cap", "display_paced"] {
+        for key in ["fg_pacing", "fg_output_cap"] {
             let row = row_for(key).expect("the row");
             assert_eq!(
                 effective(row, None, None, &[]),
@@ -493,6 +493,25 @@ bvh_quality = default
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn display_paced_defaults_to_off_and_one_turns_it_on() {
+        let row = row_for("display_paced").expect("the row");
+        assert_eq!(
+            effective(row, None, None, &[]),
+            Value {
+                value: "0",
+                source: Source::Default,
+            }
+        );
+        assert_eq!(
+            effective(row, None, Some("1"), &[]),
+            Value {
+                value: "1",
+                source: Source::File,
+            }
+        );
     }
 
     #[test]

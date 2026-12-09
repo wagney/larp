@@ -224,7 +224,7 @@
         "porto.mb.512": "512 MB",
         "porto.mb.1024": "1024 MB",
         "porto.mb.2048": "2048 MB",
-        "porto.display_paced.help": "Frame generation display pacing (V27; default on)",
+        "porto.display_paced.help": "Frame generation display pacing (V27)",
         "porto.fg_output_cap.help": "Frame generation output cap (V27; default on)",
         "porto.fg_pacing.help": "Frame generation pacing (default on)",
         "porto.antilag2.help": "Anti-Lag 2 (AMD)",
