@@ -1131,6 +1131,30 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+
+    /// porto: `120`'s two pure diagnostics, as (turn in degrees, position
+    /// delta, projection slack) of `self` against `earlier` and the dispatch's
+    /// own planes and fov. The angle is the largest change of any axis (right, up,
+    /// forward) in degrees; the delta, the distance between the positions; the
+    /// slack, the largest relative difference `View::of_dispatch`'s 1e-3 check
+    /// passed on (the only tie between the record and the dispatch: the
+    /// dispatch carries no record index, so a record of another frame with the
+    /// same projection passes with a slack like any other frame's). Pure.
+    fn probe(&self, earlier: &View, planes: [f32; 2], dispatch_fov: f32) -> (f64, f64, f64) {
+        let (now, was) = (self.axes(), earlier.axes());
+        let dot = |a: [f32; 3], b: [f32; 3]| f64::from(a[0]) * f64::from(b[0]) + f64::from(a[1]) * f64::from(b[1]) + f64::from(a[2]) * f64::from(b[2]);
+        let turn = (0..3)
+            .map(|i| dot(now[i], was[i]).clamp(-1.0, 1.0).acos().to_degrees())
+            .fold(0.0f64, f64::max);
+        let moved = (0..3).map(|i| f64::from(now[3][i]) - f64::from(was[3][i])).map(|d| d * d).sum::<f64>().sqrt();
+        let rel = |a: f64, b: f64| (a - b).abs() / a.abs().max(b.abs()).max(f64::MIN_POSITIVE);
+        let (near, far) = (f64::from(self.near.min(self.far)), f64::from(self.near.max(self.far)));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let slack = [rel(near, least), rel(far, most), rel(f64::from(self.fov), f64::from(dispatch_fov))]
+            .into_iter()
+            .fold(0.0f64, f64::max);
+        (turn, moved, slack)
+    }
 }
 
 /// A list of ours and its allocator, our fence's value behind its last
@@ -2271,6 +2295,10 @@ pub(crate) fn present(
                             }
                         });
                         let [right, up, forward, position] = view.axes();
+                        if camera_angle_probe() { // porto: larp#120 camera-turn probe
+                            let (turn, moved, slack) = view.probe(&earlier, inputs.planes, inputs.fov);
+                            tracing::info!(turn_degrees = turn, position_delta = moved, projection_slack = slack, reset, "frame generation camera probe (FSR)");
+                        }
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
@@ -2441,6 +2469,21 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// porto: `LARP_120_CAMERA_ANGLE=1` (off): at each FSR-generated picture,
+/// log this frame's camera turn/position delta against the previous frame's
+/// and the projection slack `View::of_dispatch` passed. Counts only; off, the
+/// FSR path is unchanged (one cached env read). See the switch file.
+fn camera_angle_probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_120_CAMERA_ANGLE");
+        if on {
+            tracing::info!("frame generation: camera-angle probe on (LARP_120_CAMERA_ANGLE)");
+        }
+        on
+    })
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -3164,6 +3207,23 @@ mod streamline_camera_tests {
         assert_eq!(constants.to_clip, projection.to_clip);
         assert_eq!(constants.from_clip, projection.from_clip);
         assert_eq!(constants.axes, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn probe_reads_turn_position_and_projection_slack() {
+        // porto: larp#120. Same camera: nothing turned, nothing moved, and
+        // the dispatch's planes/fov are the record's own, so no slack.
+        let still = view([1.0, 2.0, 3.0], 0.3);
+        let (turn, moved, slack) = still.probe(&still, [FAR, NEAR], FOV_DEGREES.to_radians());
+        assert!(turn.abs() < 1e-9 && moved.abs() < 1e-12 && slack.abs() < 1e-12, "{turn} {moved} {slack}");
+        // Yaw right by 0.2 rad and step 0.6/0.9 along x/z: the turn is the yaw.
+        let now = view([1.6, 2.0, 2.1], 0.5);
+        let (turn, moved, _) = now.probe(&still, [FAR, NEAR], FOV_DEGREES.to_radians());
+        assert!((turn - 0.2f32.to_degrees() as f64).abs() < 1e-3, "turn {turn}");
+        assert!((moved - 0.6f64.hypot(0.9)).abs() < 1e-6, "moved {moved}");
+        // A dispatch whose far plane is 0.05% off the record's: that is the slack.
+        let (_, _, slack) = still.probe(&still, [FAR * 1.0005, NEAR], FOV_DEGREES.to_radians());
+        assert!((slack - 0.0005).abs() < 1e-6, "slack {slack}");
     }
 }
 
