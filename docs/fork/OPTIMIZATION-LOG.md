@@ -19,7 +19,7 @@ Every measured baseline, diagnostic ranking, and A/B result on Porto's private l
 | _pending_ | M26 | _(main baseline)_ | A | _pending_ | `street` | _0/3_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | Initial 3x300 s fork `main` baseline (run on machine A) |
 | _pending_ | M26 | _(main baseline)_ | A | _pending_ | `balcony` | _0/3_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | Initial 3x300 s fork `main` baseline (run on machine A) |
 | 2026-12-07 | M25 | `LARP_M25_SPANS=1` (+ `LARP_M25_RT_OFF=1`) | A | `1441893` | `street`, `balcony` | 3+1 / 3+1 per scene | - | - | street 7, 7, 5 (RT off 5); balcony 7, 4, 5 (RT off 7) | - | - | Diagnostic ranking recorded: card ms per phase and pipeline, CPU ms per phase, RT ≈ 2.5 ms/frame of card time on both scenes ([porto#607](https://github.com/moesuito-dev/porto/issues/607)) |
-| 2026-12-06 | E15 | 16 GiB locked (`ram-hog.py`, `VirtualLock`) vs none | J (contributor) | `48cc11f` | `street`, `balcony` | 3/3 per arm per scene | street 35.0 -> 35.6; balcony 29.8 -> 29.0 (noise) | balcony ft95 40.6 -> 42.9, ft99 44.0 -> 47.2 | balcony worst 174.9 -> 451.2 ms | - | private 20.8/20.6 GB; WS 9.6 -> 7.0 (street) | Runs in 16 GB with a stated cost (paging) |
+| 2026-12-06 | E15 | 16 GiB locked (`ram-hog.py`, `VirtualLock`) vs none | J (contributor; `docs/plan/measurement.md`'s machine card) | `48cc11f` | `street`, `balcony` | 3/3 per arm per scene | street 35.0 -> 35.6; balcony 29.8 -> 29.0 (noise) | ft95 / ft99: street 33.8 / 37.8 -> 33.7 / 38.8; balcony 40.6 / 44.0 -> 42.9 / 47.2 | street 6.3 -> 5; balcony 8 -> 9 (frames, mean of 3) | 9.7–10.3 GB in every run, both arms (the study's GB) | private 20.8 / 20.6 (street), 21.4 / 21.5 (balcony); WS 9.6 -> 7.0, 9.8 -> 7.6 (the study's GB, not GiB) | Runs in 16 GB with a stated cost (paging) |
 
 ---
 
@@ -87,7 +87,7 @@ Copy the section below for each new baseline or interleaved A/B entry (newest en
 - **Switch:** none. The arms are the machine itself: `32` as it is, and `16` with `ram-hog.py` locking 16 GiB (`VirtualLock`) before the run and holding it to the end.
 - **Scene:** `street`, `balcony` (`3x300 s` per arm, interleaved 32, 16, 16, 32, 32, 16; one warm-up run per scene not counted).
 - **Warm check:** `0` pipelines made in every window; every boot loaded, with no crash and no held stall in the load ledger.
-- **Hard faults:** `typeperf` at 1 s beside each run (`Pages Input/sec`, `Page Reads/sec`); the harness does not record them.
+- **Hard faults:** `typeperf` at 1 s beside each run (`Pages Input/sec`, `Page Reads/sec`); the harness does not record them. On balcony runs 2, 4 and 5 it stopped early, after 135, 236 and 247 of the 300 s, so their paging means cover only that part of the window.
 - **Contact sheets:** verified locally (captures not committed).
 
 | Metric (mean of 3) | street 32 | street 16 | balcony 32 | balcony 16 | Assessment |
@@ -95,12 +95,14 @@ Copy the section below for each new baseline or interleaved A/B entry (newest en
 | fps | 35.0 | 35.6 | 29.8 | 29.0 | noise |
 | ft95 (ms) | 33.8 | 33.7 | 40.6 | 42.9 | balcony +5.7 % |
 | ft99 (ms) | 37.8 | 38.8 | 44.0 | 47.2 | balcony +7.3 % |
+| Frames over 100 ms | 6.3 | 5 | 8 | 9 | |
 | Worst frame (ms) | 234.9 | 219.3 | 174.9 | 451.2 | one balcony run at 833.7 |
 | larp private median (GB) | 20.8 | 20.6 | 21.4 | 21.5 | unchanged |
 | larp working set median (GB) | 9.6 | 7.0 | 9.8 | 7.6 | trimmed |
 | Available memory, minimum (MB) | 13,171 | 235 | 13,463 | 358 | |
-| Pages input/s, mean | 928 | 3,598 | 257 | 3,013 | 4x / 12x |
+| Pages input/s, mean | 928 | 3,598 | 257 | 3,013 | 4x / 12x (balcony: partial windows, above) |
 | larp on the card, median (MB) | 7,305 | 7,431 | 7,755 | 7,737 | unchanged |
+| Local VRAM, median (harness sampler) | 9.7–10.3 GB in every run | | | | same in both arms |
 
 **Verdict:** `baseline recorded`. larp runs in 16 GB with a stated cost: the street is unchanged; on the balcony, the tail frames are 6–7 % longer and one run stalled for 0.83 s; in both scenes the cost is paging. 32 GB stays the comfortable target. **What this does not prove:**
 - machine A's rows;
