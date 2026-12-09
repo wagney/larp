@@ -365,28 +365,54 @@ fn parts_of(host: &HostPipeline, title: usize) -> PipeParts {
     }
 }
 
+/// What the cache says about a call, decided from identities alone (no D3D12 object), so a
+/// test can give it any case.
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    /// The entry at this index is the host's pipeline: use it.
+    Is(usize),
+    /// The entry at this index is for the same title address and table, but the host holds
+    /// another pipeline state there now (the title released the pipeline and made another at
+    /// its address): the entry is to be rebuilt in place.
+    Stale(usize),
+    /// No entry for this title address and table: build one and add it.
+    New,
+    /// The host has no pipeline for the title address yet: still being made.
+    Making,
+}
+
+/// `seen` is each cached entry's `(title address, table, pipeline state address)`, in index
+/// order; `host_pso` is the pipeline state the host holds for the title now. Never allocates.
+fn pick(
+    seen: impl Iterator<Item = (usize, u32, usize)>,
+    title: usize,
+    table: u32,
+    host_pso: Option<usize>,
+) -> Pick {
+    let Some(host_pso) = host_pso else {
+        return Pick::Making;
+    };
+    match seen
+        .enumerate()
+        .find(|&(_, (t, b, _))| t == title && b == table)
+    {
+        Some((i, (_, _, pso))) if pso == host_pso => Pick::Is(i),
+        Some((i, _)) => Pick::Stale(i),
+        None => Pick::New,
+    }
+}
+
 impl Pipe {
-    fn find(pipes: &mut Vec<Pipe>, title: usize, table: u32) -> Lookup {
-        if let Some(i) = pipes
-            .iter()
-            .position(|p| p.title == title && p.table == table)
-        {
-            return Lookup::Is(i);
-        }
-        let Some(host) = crate::pipeline::host_pipeline(title as This) else {
-            return Lookup::Making;
-        };
+    /// The entry for the host's pipeline at the title address `title`, for `table`.
+    fn make(host: &HostPipeline, title: usize, table: u32) -> Result<Pipe, &'static str> {
         let parts = parts_of(host, title);
-        let spec = match PipeSpec::check(&parts, table) {
-            Ok(spec) => spec,
-            Err(why) => return Lookup::Odd(why),
-        };
+        let spec = PipeSpec::check(&parts, table)?;
         let stores = host
             .stages
             .first()
             .and_then(translated_of)
             .is_some_and(|t| t.stores);
-        pipes.push(Pipe {
+        Ok(Pipe {
             title,
             table,
             spec,
@@ -394,8 +420,42 @@ impl Pipe {
             root: host.root.clone(),
             stores,
             name: host.name.clone(),
-        });
-        Lookup::Is(pipes.len() - 1)
+        })
+    }
+
+    fn find(pipes: &mut Vec<Pipe>, title: usize, table: u32) -> Lookup {
+        // The cache is keyed by the title's address and the table, but a title pipeline
+        // released and another made at the same address is another host pipeline. larp's own
+        // path (`State::bind`) tells them apart by host object, so the recorder does too: a
+        // hit is used only while its pipeline state is the one the host holds now. A stale
+        // entry is rebuilt in place, so the indices of the other entries never move.
+        let host = crate::pipeline::host_pipeline(title as This);
+        let picked = pick(
+            pipes
+                .iter()
+                .map(|p| (p.title, p.table, p.pso.as_raw() as usize)),
+            title,
+            table,
+            host.map(|h| h.pso.as_raw() as usize),
+        );
+        match (picked, host) {
+            (Pick::Is(i), _) => Lookup::Is(i),
+            (Pick::Stale(i), Some(host)) => match Self::make(host, title, table) {
+                Ok(pipe) => {
+                    pipes[i] = pipe;
+                    Lookup::Is(i)
+                }
+                Err(why) => Lookup::Odd(why),
+            },
+            (Pick::New, Some(host)) => match Self::make(host, title, table) {
+                Ok(pipe) => {
+                    pipes.push(pipe);
+                    Lookup::Is(pipes.len() - 1)
+                }
+                Err(why) => Lookup::Odd(why),
+            },
+            _ => Lookup::Making,
+        }
     }
 }
 
@@ -1136,6 +1196,50 @@ pub fn take_report_line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // (title address, table, pipeline state address), as the cache holds them.
+    const CACHED: [(usize, u32, usize); 3] = [(0x10, 0, 0xa0), (0x20, 0, 0xb0), (0x20, 1, 0xc0)];
+
+    #[test]
+    fn a_hit_on_the_hosts_pipeline_state_is_used() {
+        assert_eq!(pick(CACHED.into_iter(), 0x20, 0, Some(0xb0)), Pick::Is(1));
+        assert_eq!(pick(CACHED.into_iter(), 0x20, 1, Some(0xc0)), Pick::Is(2));
+    }
+
+    #[test]
+    fn a_hit_on_another_pipeline_state_at_the_same_address_is_stale() {
+        // The title released the pipeline at 0x20 and made another there: same title address
+        // and table, another host pipeline state. A title-and-table match alone would hit.
+        assert_eq!(pick(CACHED.into_iter(), 0x20, 0, Some(0xd0)), Pick::Stale(1));
+        assert_eq!(pick(CACHED.into_iter(), 0x10, 0, Some(0xa1)), Pick::Stale(0));
+    }
+
+    #[test]
+    fn a_stale_entry_does_not_move_the_others() {
+        // Stale names the entry to rebuild in place: it answers an index, and removes nothing.
+        let mut cached = CACHED;
+        let Pick::Stale(at) = pick(cached.into_iter(), 0x20, 0, Some(0xd0)) else {
+            panic!("expected a stale entry");
+        };
+        cached[at].2 = 0xd0;
+        assert_eq!(pick(cached.into_iter(), 0x20, 0, Some(0xd0)), Pick::Is(1));
+        assert_eq!(pick(cached.into_iter(), 0x20, 1, Some(0xc0)), Pick::Is(2));
+        assert_eq!(pick(cached.into_iter(), 0x10, 0, Some(0xa0)), Pick::Is(0));
+    }
+
+    #[test]
+    fn an_address_or_table_not_cached_is_new() {
+        assert_eq!(pick(CACHED.into_iter(), 0x30, 0, Some(0xe0)), Pick::New);
+        assert_eq!(pick(CACHED.into_iter(), 0x10, 1, Some(0xa0)), Pick::New);
+        assert_eq!(pick(std::iter::empty(), 0x10, 0, Some(0xa0)), Pick::New);
+    }
+
+    #[test]
+    fn a_pipeline_the_host_has_not_made_is_making() {
+        assert_eq!(pick(CACHED.into_iter(), 0x20, 0, None), Pick::Making);
+        assert_eq!(pick(CACHED.into_iter(), 0x30, 0, None), Pick::Making);
+        assert_eq!(pick(std::iter::empty(), 0x10, 0, None), Pick::Making);
+    }
 
     #[test]
     fn an_ok_without_a_landed_dispatch_is_lost() {
