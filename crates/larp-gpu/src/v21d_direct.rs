@@ -316,7 +316,7 @@ fn translated_of(s: &Stage) -> Option<&crate::pipeline::Translated> {
     }
 }
 
-fn parts_of(host: &HostPipeline, title: usize) -> GfxParts {
+pub(crate) fn parts_of(host: &HostPipeline, title: usize) -> GfxParts {
     let builder_or_skipped =
         crate::pipeline::is_builder(title as This) || crate::pipeline::is_skipped(title as This);
     GfxParts {
@@ -658,7 +658,25 @@ impl Held {
     }
 }
 
-fn record_of(view: &DirectView) -> Result<crate::descriptor::View, Refusal> {
+/// A recorded draw's table made by V31's mesh recorder (`crate::v31_mesh`),
+/// as this recorder makes its own.
+impl Table {
+    pub(crate) fn new(heap: usize, host_id: u64, first: u32, n: u32) -> Self {
+        Table {
+            heap,
+            host_id,
+            first,
+            n,
+            _kept: Vec::new(),
+        }
+    }
+
+    pub(crate) fn keep(&mut self, kept: ID3D12Resource) {
+        self._kept.push(kept);
+    }
+}
+
+pub(crate) fn record_of(view: &DirectView) -> Result<crate::descriptor::View, Refusal> {
     let [tag, i, generation] = view.words;
     if tag != crate::descriptor::VIEW_TAG {
         return Err(no("a record is not a view"));

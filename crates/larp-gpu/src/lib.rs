@@ -160,6 +160,7 @@ pub mod v21d_direct; // porto: V21d's direct graphics recorder (LARP_V21D_PASS),
 pub mod v21d_reader; // porto: V21d's graphics context reader and site (LARP_V21D_PASS), moesuito-dev/porto#621.
 pub mod v36; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
 pub mod v31; // porto: V31's counters-only probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
+pub mod v31_mesh; // porto: V31's mesh and indirect-mesh recorder (LARP_V31_MESH, off, not wired), moesuito-dev/porto#681.
 pub mod v35; // porto: V35's seam dispatcher state, owner token, and rdtsc cost probe (LARP_V35_DISPATCHER, off), moesuito-dev/porto#716.
 #[cfg(feature = "diagnostics")]
 mod writers;
