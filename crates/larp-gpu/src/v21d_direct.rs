@@ -51,6 +51,9 @@ use windows::core::Interface;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::{HostPipeline, Stage};
+use crate::v21c_direct::{
+    MOST_VIEWS, ShapeKey, Shapes, V37Count, V37Counts, ViewMiss, memo_stands, shape_cache_on, v37_look,
+};
 use crate::v21c_reader::DirectView;
 use crate::v21d_reader::{CONSTANT_BYTES, Direct, Refusal};
 
@@ -432,17 +435,25 @@ impl Pipe {
         let Some(host) = host else {
             return Lookup::Making;
         };
-        let spec = match GfxSpec::check(&parts_of(host, title), table) {
-            Ok(spec) => spec,
-            Err(why) => return Lookup::Odd(why),
-        };
+        match Self::make(host, title, table) {
+            Ok(pipe) => {
+                pipes.push(pipe);
+                Lookup::Is(pipes.len() - 1)
+            }
+            Err(why) => Lookup::Odd(why),
+        }
+    }
+
+    /// The entry for the host's pipeline at the title address `title`, for `table`.
+    fn make(host: &HostPipeline, title: usize, table: u32) -> Result<Pipe, &'static str> {
+        let spec = GfxSpec::check(&parts_of(host, title), table)?;
         let compare_refusal = match blend_of(&host.state) {
             None => Some("compare: blend state unknown"),
             Some((true, _)) => Some("compare: pipeline blends"),
             Some((false, mask)) if mask != 0xf => Some("compare: partial write mask"),
             Some(_) => None,
         };
-        pipes.push(Pipe {
+        Ok(Pipe {
             title,
             table,
             spec,
@@ -450,8 +461,41 @@ impl Pipe {
             root: host.root.clone(),
             name: host.name.clone(),
             compare_refusal,
-        });
-        Lookup::Is(pipes.len() - 1)
+        })
+    }
+
+    /// V37 (`LARP_V37_SHAPE_CACHE`, on only): the entry for `host`, decided
+    /// by larp#95's `pick` as V21c's site does. A stale entry is rebuilt in
+    /// place, never removed, so the places the shapes keep never move; the
+    /// shapes that named it are let go.
+    fn find_by_host(pipes: &mut Vec<Pipe>, title: usize, table: u32, host: &HostPipeline) -> Lookup {
+        let picked = crate::v21c_direct::pick(
+            pipes.iter().map(|p| (p.title, p.table, p.pso.as_raw() as usize)),
+            title,
+            table,
+            Some(host.pso.as_raw() as usize),
+        );
+        match picked {
+            crate::v21c_direct::Pick::Is(i) => Lookup::Is(i),
+            crate::v21c_direct::Pick::Stale(i) => match Self::make(host, title, table) {
+                Ok(pipe) => {
+                    pipes[i] = pipe;
+                    V37D.note(V37Count::PipeRemade);
+                    V37D_SHAPES.with_borrow_mut(|s| s.drop_pipe(i));
+                    Lookup::Is(i)
+                }
+                Err(why) => Lookup::Odd(why),
+            },
+            crate::v21c_direct::Pick::New => match Self::make(host, title, table) {
+                Ok(pipe) => {
+                    pipes.push(pipe);
+                    Lookup::Is(pipes.len() - 1)
+                }
+                Err(why) => Lookup::Odd(why),
+            },
+            // `host` is given, so `pick` never answers `Making` here.
+            crate::v21c_direct::Pick::Making => Lookup::Making,
+        }
     }
 }
 
@@ -466,6 +510,115 @@ enum Hit {
 /// pipeline's host pipeline `now` (`None` while one is being made).
 fn still_current(cached: usize, now: Option<usize>) -> Hit {
     if now == Some(cached) { Hit::Current } else { Hit::Stale }
+}
+
+// --- V37: the shape cache at V21d's site (`LARP_V37_SHAPE_CACHE`, off), moesuito-dev/porto#726 ---
+//
+// The shape, its look-up and the rules for a kept record are V21c's site's
+// (`v21c_direct`); V21d keeps its own shapes, records and counts. V21d looks
+// up no host copy, so only the record is kept; its held and readable views
+// stay table work (V39). The target's record is a plain read of its slot, so
+// it is not kept.
+
+/// V21d's V37 counts, on the `V21d direct:` line.
+static V37D: V37Counts = V37Counts::new();
+
+/// A view's record as resolved, with how long it stands and the count of
+/// table entries moved (`descriptor::v37_moved`) when it was resolved.
+struct RecordMemo {
+    record: crate::descriptor::View,
+    stands: crate::descriptor::V37Stands,
+    moved: u64,
+}
+
+type RecordMemos = std::collections::HashMap<
+    u64,
+    RecordMemo,
+    std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>,
+>;
+
+thread_local! {
+    /// The shapes seen on this thread, each with its pipeline's place in
+    /// V21d's `PIPES`.
+    static V37D_SHAPES: RefCell<Shapes> = const { RefCell::new(Shapes::new()) };
+    /// Each view's record as resolved on this thread, by its record words.
+    static V37D_RECORDS: RefCell<RecordMemos> = RefCell::new(RecordMemos::default());
+}
+
+/// Whether a call goes through the shape cache: the `wrong-output` control
+/// bypasses it (V21d has no `new-tables` control).
+fn v37d_takes(controls: Controls) -> bool {
+    !controls.wrong_output
+}
+
+/// A call's shape, as V21c's: the title pipeline and its host pipeline (by
+/// object), the table's root index, the two heaps, the table's length, and
+/// the shader heaps' list as published.
+fn v37d_shape(d: &Direct, host: &HostPipeline) -> (ShapeKey, Option<usize>) {
+    let key = ShapeKey {
+        title: d.pipeline as usize,
+        pso: host.pso.as_raw() as usize,
+        table: d.root_index,
+        views_heap: d.heaps.views as usize,
+        samplers_heap: d.heaps.samplers as usize,
+        len: d.len,
+        epoch: crate::descriptor::shader_heaps_epoch(),
+    };
+    let hit = V37D_SHAPES.with_borrow_mut(|s| v37_look(s, &V37D, &key));
+    (key, hit)
+}
+
+/// The record kept for `word`, if it still stands with `now_moved` table
+/// entries moved so far; one that no longer stands is let go. V21d keeps no
+/// host copy, so only the record's own rule applies.
+fn v37d_kept(memos: &mut RecordMemos, word: u64, now_moved: u64) -> Result<crate::descriptor::View, ViewMiss> {
+    let Some(memo) = memos.get(&word) else {
+        return Err(ViewMiss::New);
+    };
+    match memo_stands(memo.stands, memo.moved, now_moved, 0, 0, || false) {
+        Ok(()) => Ok(memo.record.clone()),
+        Err(why) => {
+            memos.remove(&word);
+            Err(why)
+        }
+    }
+}
+
+/// [`record_of`] through the kept records: a view seen before is not looked
+/// up again while its record stands.
+fn v37d_record_of(view: &DirectView) -> Result<crate::descriptor::View, Refusal> {
+    let [tag, i, generation] = view.words;
+    let stands = crate::descriptor::v37_stands(generation);
+    if tag != crate::descriptor::VIEW_TAG || stands == crate::descriptor::V37Stands::NotKept {
+        V37D.note(V37Count::ViewNotKept);
+        return record_of(view);
+    }
+    let word = u64::from(generation) << 32 | u64::from(i);
+    // Read before any look-up: an entry moved during one shows at the next call.
+    let now_moved = crate::descriptor::v37_moved();
+    match V37D_RECORDS.with_borrow_mut(|memos| v37d_kept(memos, word, now_moved)) {
+        Ok(record) => {
+            V37D.note(V37Count::ViewHit);
+            return Ok(record);
+        }
+        Err(ViewMiss::Moved) => V37D.note(V37Count::ViewMoved),
+        Err(ViewMiss::New | ViewMiss::Copy) => V37D.note(V37Count::ViewNew),
+    }
+    let record = record_of(view)?;
+    V37D_RECORDS.with_borrow_mut(|memos| {
+        if memos.len() >= MOST_VIEWS {
+            memos.clear();
+        }
+        memos.insert(
+            word,
+            RecordMemo {
+                record: record.clone(),
+                stands,
+                moved: now_moved,
+            },
+        );
+    });
+    Ok(record)
 }
 
 /// Dynamic host descriptor slots of one recorded draw's table, kept with what
@@ -623,8 +776,28 @@ impl crate::draw::State {
         }
         let views_heap_this = d.heaps.views as This;
         let samplers_heap_this = d.heaps.samplers as This;
-        if !crate::descriptor::is_live_shader_heap(views_heap_this as usize)
-            || !crate::descriptor::is_live_shader_heap(samplers_heap_this as usize)
+        // V37 (`LARP_V37_SHAPE_CACHE`, off): a shape seen with the same heap
+        // list skips the heaps' liveness look-ups; a new one reads the
+        // published list, not the lock. `wrong-output` bypasses the cache.
+        let v37 = shape_cache_on() && {
+            let takes = v37d_takes(controls);
+            if !takes {
+                V37D.note(V37Count::Bypassed);
+            }
+            takes
+        };
+        let v37_host = if v37 {
+            crate::pipeline::host_pipeline(d.pipeline as This)
+        } else {
+            None
+        };
+        let shape = v37_host.map(|host| v37d_shape(d, host));
+        let live = |heap: This| match &shape {
+            Some((key, _)) => crate::descriptor::is_live_in_epoch(key.epoch, heap as usize),
+            None => crate::descriptor::is_live_shader_heap(heap as usize),
+        };
+        if shape.as_ref().is_none_or(|(_, hit)| hit.is_none())
+            && (!live(views_heap_this) || !live(samplers_heap_this))
         {
             return Err(no("a descriptor heap is not a live shader heap"));
         }
@@ -640,10 +813,30 @@ impl crate::draw::State {
         let heap_key = std::ptr::from_ref(views_heap) as usize;
         let compare = crate::v21b::on() && crate::v21b::active_run().is_some();
         let target = crate::descriptor::rtv_record(d.target).ok_or(no("target has no view"))?;
-        let records = views.iter().map(record_of).collect::<Result<Vec<_>, _>>()?;
+        let records = if v37 {
+            views.iter().map(v37d_record_of).collect::<Result<Vec<_>, _>>()?
+        } else {
+            views.iter().map(record_of).collect::<Result<Vec<_>, _>>()?
+        };
 
         PIPES.with_borrow_mut(|pipes| {
-            let pipe = match Pipe::find(pipes, d.pipeline as usize, d.root_index) {
+            let found = match (v37, v37_host, &shape) {
+                (false, _, _) => Pipe::find(pipes, d.pipeline as usize, d.root_index),
+                (true, Some(host), Some((key, hit))) => match hit {
+                    Some(i) => Lookup::Is(*i),
+                    None => {
+                        let found =
+                            Pipe::find_by_host(pipes, d.pipeline as usize, d.root_index, host);
+                        if let Lookup::Is(i) = found {
+                            V37D_SHAPES.with_borrow_mut(|s| s.put(*key, i));
+                        }
+                        found
+                    }
+                },
+                // V37 keys on the host pipeline: none ready yet.
+                (true, _, _) => Lookup::Making,
+            };
+            let pipe = match found {
                 Lookup::Is(i) => &pipes[i],
                 Lookup::Making => return Err(no("pipeline making")),
                 Lookup::Odd(why) => return Err(no(why)),
@@ -942,7 +1135,7 @@ pub fn take_report_line() -> Option<String> {
     Some(format!(
         "V21d direct: mode={mode} recorded={} fallback={} (after callback {}) lost={} \
          direct_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) \
-         original_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) refused={:?}",
+         original_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) refused={:?}{}",
         s.recorded,
         s.fallback,
         s.after_callback,
@@ -956,6 +1149,7 @@ pub fn take_report_line() -> Option<String> {
         o.2,
         o.3,
         s.refused,
+        V37D.take_part(),
     ))
 }
 
@@ -1203,6 +1397,100 @@ mod tests {
         );
         assert!(line.contains("\"pipeline making\": 1"), "{line}");
         assert_eq!(take_report_line(), None);
+    }
+
+    #[test]
+    fn v37_v21d_wrong_output_bypasses_the_cache() {
+        assert!(v37d_takes(Controls::default()));
+        assert!(!v37d_takes(Controls { wrong_output: true }));
+    }
+
+    #[test]
+    fn v37_v21d_a_table_entry_moved_looks_its_record_up_again() {
+        use crate::descriptor::{V37Stands, View};
+        let mut memos = RecordMemos::default();
+        let word = 7u64 << 32 | 3;
+        memos.insert(
+            word,
+            RecordMemo {
+                record: View::Constant(0x1000, 256),
+                stands: V37Stands::WhileNoEntryMoves,
+                moved: 5,
+            },
+        );
+        assert!(matches!(v37d_kept(&mut memos, word, 5), Ok(View::Constant(0x1000, 256))));
+        // A table entry's generation moved: the record may name no view now.
+        assert_eq!(v37d_kept(&mut memos, word, 6).err(), Some(ViewMiss::Moved));
+        // ... and it is let go.
+        assert_eq!(v37d_kept(&mut memos, word, 6).err(), Some(ViewMiss::New));
+    }
+
+    #[test]
+    fn v37_v21d_a_constant_or_placed_record_stands_whatever_moves() {
+        use crate::descriptor::{V37Stands, View};
+        let mut memos = RecordMemos::default();
+        memos.insert(
+            1,
+            RecordMemo {
+                record: View::Constant(0x2000, 64),
+                stands: V37Stands::Always,
+                moved: 0,
+            },
+        );
+        assert!(v37d_kept(&mut memos, 1, 99).is_ok());
+        assert_eq!(v37d_kept(&mut memos, 2, 99).err(), Some(ViewMiss::New));
+    }
+
+    #[test]
+    fn v37_v21d_a_pipeline_remade_at_the_same_address_is_rebuilt_in_place() {
+        use crate::v21c_direct::{Pick, pick};
+        // V21d's kept pipelines: (title address, table, host pipeline).
+        let seen = [(0x10, 0, 0xa), (0x20, 1, 0xb)];
+        assert_eq!(pick(seen.into_iter(), 0x20, 1, Some(0xb)), Pick::Is(1));
+        // The title released 0x20's pipeline and made another at its address:
+        // the entry at 1 is rebuilt there, never returned as it was.
+        assert_eq!(pick(seen.into_iter(), 0x20, 1, Some(0xc)), Pick::Stale(1));
+        assert_eq!(pick(seen.into_iter(), 0x30, 0, Some(0xd)), Pick::New);
+    }
+
+    #[test]
+    fn v37_v21d_counts_are_its_own() {
+        let counts = V37Counts::new();
+        counts.note(V37Count::ShapeHit);
+        counts.note(V37Count::ShapeHit);
+        counts.note(V37Count::ViewMoved);
+        let n = counts.take();
+        assert_eq!(n[V37Count::ShapeHit as usize], 2);
+        assert_eq!(n[V37Count::ViewMoved as usize], 1);
+        let line = crate::v21c_direct::format_v37_part(&n);
+        assert!(line.contains("shape(hit=2 new=0 heaps=0 remade=0)"), "{line}");
+        assert!(line.contains("moved=1"), "{line}");
+        assert_eq!(counts.take(), [0; crate::v21c_direct::V37_COUNTS]);
+    }
+
+    #[test]
+    fn v37_v21d_a_seen_shape_hits_and_a_new_heap_list_misses() {
+        let counts = V37Counts::new();
+        let mut shapes = Shapes::new();
+        let key = ShapeKey {
+            title: 0x10,
+            pso: 0xa,
+            table: 2,
+            views_heap: 0x100,
+            samplers_heap: 0x200,
+            len: 8,
+            epoch: 0x3000,
+        };
+        assert_eq!(v37_look(&mut shapes, &counts, &key), None);
+        shapes.put(key, 4);
+        assert_eq!(v37_look(&mut shapes, &counts, &key), Some(4));
+        let made = ShapeKey { epoch: 0x4000, ..key };
+        assert_eq!(v37_look(&mut shapes, &counts, &made), None);
+        let n = counts.take();
+        assert_eq!(
+            (n[V37Count::ShapeNew as usize], n[V37Count::ShapeHit as usize], n[V37Count::ShapeHeaps as usize]),
+            (1, 1, 1)
+        );
     }
 
     #[test]

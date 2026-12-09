@@ -368,7 +368,7 @@ fn parts_of(host: &HostPipeline, title: usize) -> PipeParts {
 /// What the cache says about a call, decided from identities alone (no D3D12 object), so a
 /// test can give it any case.
 #[derive(Debug, PartialEq, Eq)]
-enum Pick {
+pub(crate) enum Pick {
     /// The entry at this index is the host's pipeline: use it.
     Is(usize),
     /// The entry at this index is for the same title address and table, but the host holds
@@ -383,7 +383,7 @@ enum Pick {
 
 /// `seen` is each cached entry's `(title address, table, pipeline state address)`, in index
 /// order; `host_pso` is the pipeline state the host holds for the title now. Never allocates.
-fn pick(
+pub(crate) fn pick(
     seen: impl Iterator<Item = (usize, u32, usize)>,
     title: usize,
     table: u32,
@@ -457,6 +457,395 @@ impl Pipe {
             _ => Lookup::Making,
         }
     }
+
+    /// V37: [`Pipe::find`] with the host pipeline the shape already looked up,
+    /// so it is not looked up twice. The decision is [`pick`]'s (larp#95): a
+    /// stale entry is rebuilt in place, as `find` does, and the shapes that
+    /// named it are dropped, since they kept its index for the old pipeline.
+    fn find_by_host(
+        pipes: &mut Vec<Pipe>,
+        title: usize,
+        table: u32,
+        host: &HostPipeline,
+    ) -> Lookup {
+        let picked = pick(
+            pipes
+                .iter()
+                .map(|p| (p.title, p.table, p.pso.as_raw() as usize)),
+            title,
+            table,
+            Some(host.pso.as_raw() as usize),
+        );
+        match picked {
+            Pick::Is(i) => Lookup::Is(i),
+            Pick::Stale(i) => match Self::make(host, title, table) {
+                Ok(pipe) => {
+                    pipes[i] = pipe;
+                    note_v37(V37Count::PipeRemade);
+                    SHAPES.with_borrow_mut(|s| s.drop_pipe(i));
+                    Lookup::Is(i)
+                }
+                Err(why) => Lookup::Odd(why),
+            },
+            Pick::New => match Self::make(host, title, table) {
+                Ok(pipe) => {
+                    pipes.push(pipe);
+                    Lookup::Is(pipes.len() - 1)
+                }
+                Err(why) => Lookup::Odd(why),
+            },
+            // `host` is given, so `pick` never answers `Making` here.
+            Pick::Making => Lookup::Making,
+        }
+    }
+}
+
+// --- V37: the shape cache (`LARP_V37_SHAPE_CACHE`, off), moesuito-dev/porto#726 ---
+
+/// Switch: a call whose shape the recorder has seen skips the checks and
+/// look-ups that depend only on that shape (V37). Off by default.
+pub const SHAPE_SWITCH: &str = "LARP_V37_SHAPE_CACHE";
+
+/// Most shapes kept per thread.
+const MOST_SHAPES: usize = 64;
+
+/// Most resolved views kept per thread; past it, they are all let go.
+pub(crate) const MOST_VIEWS: usize = 1024;
+
+/// `1`, `on` or `true` (trimmed, any case) turns the shape cache on; anything
+/// else, or unset, leaves it off.
+pub fn parse_shape_switch(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+pub fn shape_cache_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_shape_switch(std::env::var(SHAPE_SWITCH).ok().as_deref());
+        if on {
+            tracing::info!(
+                "V37 shape cache: on ({SHAPE_SWITCH}=1): V21c's and V21d's recorders keep, per thread, what a call's shape resolves to (the pipeline, the heaps' liveness) and each view's record (in V21c, with its host copy), and check only what can change them"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a call goes through the shape cache: the `new-tables` and
+/// `wrong-output` controls bypass it.
+fn v37_takes(controls: Controls) -> bool {
+    !(controls.new_tables || controls.wrong_output)
+}
+
+/// What a call's shape is: the title pipeline and its host pipeline (by
+/// object), the table's root index, the two heaps, the table's length, and
+/// the shader heaps' list as published (`descriptor::shader_heaps_epoch`):
+/// a new list at every heap made or dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShapeKey {
+    pub(crate) title: usize,
+    pub(crate) pso: usize,
+    pub(crate) table: u32,
+    pub(crate) views_heap: usize,
+    pub(crate) samplers_heap: usize,
+    pub(crate) len: u32,
+    pub(crate) epoch: usize,
+}
+
+impl ShapeKey {
+    /// The same call shape, whatever the host pipeline and the heap list.
+    fn same_call(&self, other: &ShapeKey) -> bool {
+        self.title == other.title
+            && self.table == other.table
+            && self.views_heap == other.views_heap
+            && self.samplers_heap == other.samplers_heap
+            && self.len == other.len
+    }
+}
+
+/// Why a shape was not found: never seen, seen with another heap list
+/// (a heap made or dropped since), or seen with another host pipeline (the
+/// title pipeline remade at its address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShapeMiss {
+    New,
+    Heaps,
+    Remade,
+}
+
+/// The shapes seen on this thread, newest first, each with its pipeline's
+/// place in its recorder's `PIPES` (V21c and V21d each keep their own).
+pub(crate) struct Shapes(Vec<(ShapeKey, usize)>);
+
+impl Shapes {
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn get(&mut self, key: &ShapeKey) -> Result<usize, ShapeMiss> {
+        if let Some(at) = self.0.iter().position(|(k, _)| k == key) {
+            if at != 0 {
+                let e = self.0.remove(at);
+                self.0.insert(0, e);
+            }
+            return Ok(self.0[0].1);
+        }
+        let mut miss = ShapeMiss::New;
+        for (k, _) in self.0.iter().filter(|(k, _)| k.same_call(key)) {
+            if k.pso == key.pso {
+                return Err(ShapeMiss::Heaps);
+            }
+            miss = ShapeMiss::Remade;
+        }
+        Err(miss)
+    }
+
+    pub(crate) fn put(&mut self, key: ShapeKey, pipe: usize) {
+        self.0.retain(|(k, _)| !(k.same_call(&key) && k.pso == key.pso));
+        if self.0.len() >= MOST_SHAPES {
+            self.0.pop();
+        }
+        self.0.insert(0, (key, pipe));
+    }
+
+    /// Lets go of the shapes that named the pipeline at `pipe`.
+    pub(crate) fn drop_pipe(&mut self, pipe: usize) {
+        self.0.retain(|&(_, p)| p != pipe);
+    }
+}
+
+thread_local! {
+    static SHAPES: RefCell<Shapes> = const { RefCell::new(Shapes::new()) };
+}
+
+/// One call's shape: its key, and its pipeline's place if it was seen.
+struct V37Shape {
+    key: ShapeKey,
+    hit: Option<usize>,
+}
+
+fn v37_shape(d: &Direct, host: &HostPipeline) -> V37Shape {
+    let key = ShapeKey {
+        title: d.pipeline as usize,
+        pso: host.pso.as_raw() as usize,
+        table: d.root_index,
+        views_heap: d.heaps.views as usize,
+        samplers_heap: d.heaps.samplers as usize,
+        len: d.len,
+        epoch: crate::descriptor::shader_heaps_epoch(),
+    };
+    let hit = SHAPES.with_borrow_mut(|s| v37_look(s, &V37, &key));
+    V37Shape { key, hit }
+}
+
+/// `key` in `shapes`, the look-up counted in `counts`: its pipeline's place
+/// on a hit.
+pub(crate) fn v37_look(shapes: &mut Shapes, counts: &V37Counts, key: &ShapeKey) -> Option<usize> {
+    match shapes.get(key) {
+        Ok(i) => {
+            counts.note(V37Count::ShapeHit);
+            Some(i)
+        }
+        Err(ShapeMiss::New) => {
+            counts.note(V37Count::ShapeNew);
+            None
+        }
+        Err(ShapeMiss::Heaps) => {
+            counts.note(V37Count::ShapeHeaps);
+            None
+        }
+        Err(ShapeMiss::Remade) => {
+            counts.note(V37Count::ShapeRemade);
+            None
+        }
+    }
+}
+
+/// A view's record and host copy as resolved, with what says they still
+/// stand: the count of table entries moved (`descriptor::v37_moved`) and of
+/// host copies changed (`descriptor::stage::seq`) when they were resolved,
+/// and the title memory whose copies decide the answer.
+struct ViewMemo {
+    copy: Copy3,
+    stands: crate::descriptor::V37Stands,
+    moved: u64,
+    stamp: u64,
+    watch: (u64, u64),
+}
+
+/// Why a kept view was looked up again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewMiss {
+    /// Never resolved on this thread (or let go).
+    New,
+    /// A table entry's generation moved since: the record may name no view now.
+    Moved,
+    /// A host copy changed since, over the memory that decides the answer.
+    Copy,
+}
+
+/// Whether a kept view still answers. `met` is asked only when a host copy
+/// changed since: whether a change met the memory that decides it.
+pub(crate) fn memo_stands(
+    stands: crate::descriptor::V37Stands,
+    kept_moved: u64,
+    now_moved: u64,
+    kept_stamp: u64,
+    now_seq: u64,
+    met: impl FnOnce() -> bool,
+) -> Result<(), ViewMiss> {
+    if stands == crate::descriptor::V37Stands::WhileNoEntryMoves && kept_moved != now_moved {
+        return Err(ViewMiss::Moved);
+    }
+    if kept_stamp != now_seq && met() {
+        return Err(ViewMiss::Copy);
+    }
+    Ok(())
+}
+
+type ViewMemos = std::collections::HashMap<
+    u64,
+    ViewMemo,
+    std::hash::BuildHasherDefault<crate::descriptor::stage::KeyHasher>,
+>;
+
+thread_local! {
+    static VIEW_MEMOS: RefCell<ViewMemos> = RefCell::new(ViewMemos::default());
+}
+
+/// [`copy_of`] through the kept views: a view seen before is not looked up
+/// again while its record and its host copy stand.
+fn v37_copy_of(view: &DirectView) -> Result<Copy3, DirectRefusal> {
+    let [tag, i, generation] = view.words;
+    let stands = crate::descriptor::v37_stands(generation);
+    if tag != crate::descriptor::VIEW_TAG || stands == crate::descriptor::V37Stands::NotKept {
+        note_v37(V37Count::ViewNotKept);
+        return copy_of(view);
+    }
+    let word = u64::from(generation) << 32 | u64::from(i);
+    // Read before any look-up: a change during one shows at the next call.
+    let now_moved = crate::descriptor::v37_moved();
+    let now_seq = crate::descriptor::stage::seq();
+    let kept = VIEW_MEMOS.with_borrow_mut(|memos| {
+        let Some(memo) = memos.get_mut(&word) else {
+            return Err(ViewMiss::New);
+        };
+        match memo_stands(memo.stands, memo.moved, now_moved, memo.stamp, now_seq, || {
+            crate::descriptor::stage::met_since(memo.stamp, memo.watch)
+        }) {
+            Ok(()) => {
+                // Nothing met it up to `now_seq`: it stands as of then.
+                memo.stamp = now_seq;
+                Ok(memo.copy.clone())
+            }
+            Err(why) => {
+                memos.remove(&word);
+                Err(why)
+            }
+        }
+    });
+    match kept {
+        Ok(copy) => {
+            note_v37(V37Count::ViewHit);
+            return Ok(copy);
+        }
+        Err(ViewMiss::New) => note_v37(V37Count::ViewNew),
+        Err(ViewMiss::Moved) => note_v37(V37Count::ViewMoved),
+        Err(ViewMiss::Copy) => note_v37(V37Count::ViewCopy),
+    }
+    let record = record_of(view)?;
+    let no_buffer = DirectRefusal::RecordFailed("a view is of no buffer the host has");
+    let (found, watch) = crate::descriptor::host::buffer_copy_watched(&record).ok_or(no_buffer)?;
+    let ((found, address, len), _) = found.ok_or(no_buffer)?;
+    let copy = (found.shared(), address, len);
+    VIEW_MEMOS.with_borrow_mut(|memos| {
+        if memos.len() >= MOST_VIEWS {
+            memos.clear();
+        }
+        memos.insert(
+            word,
+            ViewMemo {
+                copy: copy.clone(),
+                stands,
+                moved: now_moved,
+                stamp: now_seq,
+                watch,
+            },
+        );
+    });
+    Ok(copy)
+}
+
+/// V37's counts, per report window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum V37Count {
+    ShapeHit,
+    ShapeNew,
+    ShapeHeaps,
+    ShapeRemade,
+    PipeRemade,
+    ViewHit,
+    ViewNew,
+    ViewMoved,
+    ViewCopy,
+    ViewNotKept,
+    Bypassed,
+}
+
+pub(crate) const V37_COUNTS: usize = 11;
+
+/// One recorder's V37 counts: V21c's and V21d's are kept apart, each on its
+/// own report line.
+pub(crate) struct V37Counts([AtomicU64; V37_COUNTS]);
+
+impl V37Counts {
+    pub(crate) const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; V37_COUNTS])
+    }
+
+    pub(crate) fn note(&self, c: V37Count) {
+        self.0[c as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The window's counts, taken.
+    pub(crate) fn take(&self) -> [u64; V37_COUNTS] {
+        std::array::from_fn(|i| self.0[i].swap(0, Ordering::Relaxed))
+    }
+
+    /// The window's counts as a report part, taken: empty when the switch is off.
+    pub(crate) fn take_part(&self) -> String {
+        if !shape_cache_on() {
+            return String::new();
+        }
+        format_v37_part(&self.take())
+    }
+}
+
+/// V21c's V37 counts.
+static V37: V37Counts = V37Counts::new();
+
+fn note_v37(c: V37Count) {
+    V37.note(c);
+}
+
+pub(crate) fn format_v37_part(n: &[u64; V37_COUNTS]) -> String {
+    use V37Count as C;
+    format!(
+        " v37 shape(hit={} new={} heaps={} remade={}) pipe_remade={} views(hit={} new={} moved={} copy={} not_kept={}) bypassed={}",
+        n[C::ShapeHit as usize],
+        n[C::ShapeNew as usize],
+        n[C::ShapeHeaps as usize],
+        n[C::ShapeRemade as usize],
+        n[C::PipeRemade as usize],
+        n[C::ViewHit as usize],
+        n[C::ViewNew as usize],
+        n[C::ViewMoved as usize],
+        n[C::ViewCopy as usize],
+        n[C::ViewNotKept as usize],
+        n[C::Bypassed as usize],
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,8 +1103,28 @@ impl crate::draw::State {
                 "a descriptor heap pointer is null",
             ));
         }
-        if !crate::descriptor::is_live_shader_heap(views_heap_this as usize)
-            || !crate::descriptor::is_live_shader_heap(samplers_heap_this as usize)
+        // V37 (`LARP_V37_SHAPE_CACHE`, off): a shape seen with the same heap
+        // list skips the heaps' liveness look-ups; a new one reads the
+        // published list, not the lock. The controls bypass the cache.
+        let v37 = shape_cache_on() && {
+            let takes = v37_takes(controls);
+            if !takes {
+                note_v37(V37Count::Bypassed);
+            }
+            takes
+        };
+        let v37_host = if v37 {
+            crate::pipeline::host_pipeline(d.pipeline as This)
+        } else {
+            None
+        };
+        let shape = v37_host.map(|host| v37_shape(d, host));
+        let live = |heap: This| match &shape {
+            Some(s) => crate::descriptor::is_live_in_epoch(s.key.epoch, heap as usize),
+            None => crate::descriptor::is_live_shader_heap(heap as usize),
+        };
+        if shape.as_ref().is_none_or(|s| s.hit.is_none())
+            && (!live(views_heap_this) || !live(samplers_heap_this))
         {
             return Err(DirectRefusal::RecordFailed(
                 "a descriptor heap is not a live shader heap",
@@ -736,7 +1145,23 @@ impl crate::draw::State {
 
         // 1. Validate pipeline & resolve all fallible resources BEFORE touching `list.list`.
         PIPES.with_borrow_mut(|pipes| {
-            let pipe = match Pipe::find(pipes, d.pipeline as usize, d.root_index) {
+            let found = match (v37, v37_host, &shape) {
+                (false, _, _) => Pipe::find(pipes, d.pipeline as usize, d.root_index),
+                (true, Some(host), Some(s)) => match s.hit {
+                    Some(i) => Lookup::Is(i),
+                    None => {
+                        let found =
+                            Pipe::find_by_host(pipes, d.pipeline as usize, d.root_index, host);
+                        if let Lookup::Is(i) = found {
+                            SHAPES.with_borrow_mut(|c| c.put(s.key, i));
+                        }
+                        found
+                    }
+                },
+                // V37 keys on the host pipeline: none ready yet.
+                (true, _, _) => Lookup::Making,
+            };
+            let pipe = match found {
                 Lookup::Is(i) => &pipes[i],
                 Lookup::Making => return Err(DirectRefusal::PipelineMaking),
                 Lookup::Odd(why) => return Err(DirectRefusal::PipelineOdd(why)),
@@ -749,7 +1174,7 @@ impl crate::draw::State {
                 views: Default::default(),
             };
             for (i, view) in views.iter().enumerate() {
-                let copy = copy_of(view)?;
+                let copy = if v37 { v37_copy_of(view)? } else { copy_of(view)? };
                 key.views[i] = (*view, copy.0.id());
                 copies[i] = Some(copy);
             }
@@ -1177,7 +1602,7 @@ pub fn take_report_line() -> Option<String> {
     Some(format!(
         "V21c direct: mode={mode_str} recorded={} fallback={} lost={} \
          direct_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) \
-         original_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) refused={:?}",
+         original_us(n={}, mean={:.2}, median={:.2}, p95={:.2}) refused={:?}{}",
         s.recorded,
         s.fallback,
         s.lost,
@@ -1190,6 +1615,7 @@ pub fn take_report_line() -> Option<String> {
         o.median,
         o.p95,
         s.refused,
+        V37.take_part(),
     ))
 }
 
@@ -1583,5 +2009,162 @@ mod tests {
         let empty = summarize_ns(&mut []);
         assert_eq!(empty.n, 0);
         assert_eq!(empty.mean, 0.0);
+    }
+
+    // --- V37: the shape cache ---
+
+    fn shape_key() -> ShapeKey {
+        ShapeKey {
+            title: 0x1000,
+            pso: 0x2000,
+            table: 3,
+            views_heap: 0x3000,
+            samplers_heap: 0x4000,
+            len: 8,
+            epoch: 0x5000,
+        }
+    }
+
+    #[test]
+    fn v37_switch_is_off_unless_set() {
+        assert!(!parse_shape_switch(None));
+        assert!(!parse_shape_switch(Some("")));
+        assert!(!parse_shape_switch(Some("0")));
+        assert!(!parse_shape_switch(Some("off")));
+        assert!(parse_shape_switch(Some("1")));
+        assert!(parse_shape_switch(Some(" On ")));
+        assert!(parse_shape_switch(Some("TRUE")));
+    }
+
+    #[test]
+    fn v37_the_controls_bypass_the_cache() {
+        assert!(v37_takes(Controls::default()));
+        assert!(!v37_takes(Controls {
+            new_tables: true,
+            wrong_output: false
+        }));
+        assert!(!v37_takes(Controls {
+            new_tables: false,
+            wrong_output: true
+        }));
+    }
+
+    #[test]
+    fn v37_a_seen_shape_hits_and_comes_first() {
+        let mut shapes = Shapes::new();
+        let a = shape_key();
+        let b = ShapeKey { table: 4, ..a };
+        assert_eq!(shapes.get(&a), Err(ShapeMiss::New));
+        shapes.put(a, 0);
+        shapes.put(b, 1);
+        assert_eq!(shapes.get(&a), Ok(0));
+        assert_eq!(shapes.0[0].0, a);
+        assert_eq!(shapes.get(&b), Ok(1));
+    }
+
+    #[test]
+    fn v37_a_heap_made_or_dropped_misses_the_shape() {
+        let mut shapes = Shapes::new();
+        let a = shape_key();
+        shapes.put(a, 0);
+        let after = ShapeKey { epoch: 0x5100, ..a };
+        assert_eq!(shapes.get(&after), Err(ShapeMiss::Heaps));
+        // The new list replaces the old one's entry.
+        shapes.put(after, 0);
+        assert_eq!(shapes.0.len(), 1);
+        assert_eq!(shapes.get(&a), Err(ShapeMiss::Heaps));
+    }
+
+    #[test]
+    fn v37_liveness_is_read_in_the_list_the_shape_names() {
+        let list: &'static Vec<(u64, u64, usize)> = Box::leak(Box::new(vec![(0, 64, 0x3000)]));
+        let epoch = std::ptr::from_ref(list) as usize;
+        assert!(crate::descriptor::is_live_in_epoch(epoch, 0x3000));
+        assert!(!crate::descriptor::is_live_in_epoch(epoch, 0x4000));
+        assert!(!crate::descriptor::is_live_in_epoch(0, 0x3000));
+    }
+
+    #[test]
+    fn v37_a_pipeline_remade_at_the_same_address_is_never_the_old_one() {
+        let mut shapes = Shapes::new();
+        let a = shape_key();
+        shapes.put(a, 0);
+        let remade = ShapeKey { pso: 0x2100, ..a };
+        assert_eq!(shapes.get(&remade), Err(ShapeMiss::Remade));
+
+        // The kept pipelines: (title pipeline, table, host pipeline). V37's
+        // `find_by_host` decides with larp#95's `pick`, given the host's pipeline.
+        let seen = [(0x1000, 3, 0x2000), (0x1000, 4, 0x2000)];
+        assert_eq!(pick(seen.into_iter(), 0x1000, 3, Some(0x2000)), Pick::Is(0));
+        assert_eq!(pick(seen.into_iter(), 0x1000, 3, Some(0x2100)), Pick::Stale(0));
+        assert_eq!(pick(seen.into_iter(), 0x1100, 3, Some(0x2000)), Pick::New);
+
+        // Replacing the pipeline lets go of the shapes that named it.
+        shapes.put(ShapeKey { table: 4, ..a }, 1);
+        shapes.drop_pipe(0);
+        assert_eq!(shapes.0.len(), 1);
+        assert_eq!(shapes.0[0].1, 1);
+    }
+
+    #[test]
+    fn v37_shapes_are_capped() {
+        let mut shapes = Shapes::new();
+        for n in 0..(MOST_SHAPES as u32 + 5) {
+            shapes.put(ShapeKey { table: n, ..shape_key() }, n as usize);
+        }
+        assert_eq!(shapes.0.len(), MOST_SHAPES);
+        assert_eq!(
+            shapes.get(&ShapeKey {
+                table: 0,
+                ..shape_key()
+            }),
+            Err(ShapeMiss::New)
+        );
+    }
+
+    #[test]
+    fn v37_record_kinds_say_how_long_they_stand() {
+        use crate::descriptor::{v37_stands, V37Stands};
+        assert_eq!(v37_stands(5), V37Stands::WhileNoEntryMoves);
+        assert_eq!(v37_stands(1 << 30 | 5), V37Stands::Always);
+        assert_eq!(v37_stands(2 << 30 | 5), V37Stands::Always);
+        assert_eq!(v37_stands(3 << 30 | 5), V37Stands::NotKept);
+    }
+
+    #[test]
+    fn v37_a_table_entry_moved_looks_its_view_up_again() {
+        use crate::descriptor::V37Stands;
+        let never = || -> bool { panic!("no copy changed: not asked") };
+        assert_eq!(memo_stands(V37Stands::WhileNoEntryMoves, 4, 4, 9, 9, never), Ok(()));
+        assert_eq!(
+            memo_stands(V37Stands::WhileNoEntryMoves, 4, 5, 9, 9, never),
+            Err(ViewMiss::Moved)
+        );
+        // A constant or placed view is named whole by its words.
+        assert_eq!(memo_stands(V37Stands::Always, 4, 5, 9, 9, never), Ok(()));
+    }
+
+    #[test]
+    fn v37_a_host_copy_remade_under_a_view_looks_it_up_again() {
+        use crate::descriptor::V37Stands;
+        assert_eq!(
+            memo_stands(V37Stands::Always, 0, 0, 9, 10, || true),
+            Err(ViewMiss::Copy)
+        );
+        // A change elsewhere leaves it standing.
+        assert_eq!(memo_stands(V37Stands::Always, 0, 0, 9, 10, || false), Ok(()));
+    }
+
+    #[test]
+    fn v37_the_report_part_names_every_count() {
+        let mut n = [0u64; V37_COUNTS];
+        n[V37Count::ShapeHit as usize] = 7;
+        n[V37Count::ViewCopy as usize] = 2;
+        n[V37Count::Bypassed as usize] = 1;
+        let line = format_v37_part(&n);
+        assert!(line.contains("shape(hit=7 new=0 heaps=0 remade=0)"));
+        assert!(line.contains("copy=2"));
+        assert!(line.ends_with("bypassed=1"));
+        assert_eq!(V37Count::Bypassed as usize, V37_COUNTS - 1);
     }
 }

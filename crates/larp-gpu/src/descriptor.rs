@@ -173,6 +173,15 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
 
+// porto: V37 shape cache (LARP_V37_SHAPE_CACHE), moesuito-dev/porto#726: the published heap list, new at every change.
+pub(crate) fn shader_heaps_epoch() -> usize { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire) as usize }
+
+// porto: V37 shape cache (LARP_V37_SHAPE_CACHE), moesuito-dev/porto#726: `heap` is in the list `epoch` names.
+pub(crate) fn is_live_in_epoch(epoch: usize, heap: usize) -> bool {
+    // SAFETY: null, or a list published for the run: each is leaked, never freed.
+    unsafe { (epoch as *const Vec<(u64, u64, usize)>).as_ref() }.is_some_and(|heaps| heaps.iter().any(|&(_, _, h)| h == heap))
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
@@ -976,6 +985,7 @@ impl Views {
         }
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        v37_note_moved(); // porto: V37 a table entry's generation moved (LARP_V37_SHAPE_CACHE).
         self.free.push(i);
     }
 
@@ -1530,6 +1540,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        v37_note_moved(); // porto: V37 a table entry's generation moved (LARP_V37_SHAPE_CACHE).
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1574,6 +1585,24 @@ pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> { // porto: V21c 
         PLACED | MIP => placed_of(i, generation),
         _ => None,
     }
+}
+
+// porto: V37 shape cache (LARP_V37_SHAPE_CACHE), moesuito-dev/porto#726: table entries whose generation moved, so far.
+static V37_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// porto: V37 shape cache (LARP_V37_SHAPE_CACHE), moesuito-dev/porto#726.
+pub(crate) fn v37_moved() -> u64 { V37_MOVED.load(std::sync::atomic::Ordering::Acquire) }
+
+// porto: V37 shape cache (LARP_V37_SHAPE_CACHE), moesuito-dev/porto#726: counts a moved generation, with the switch on only (off, larp's free path is today's).
+fn v37_note_moved() { if crate::v21c_direct::shape_cache_on() { V37_MOVED.fetch_add(1, std::sync::atomic::Ordering::Release); } }
+
+// porto: V37 shape cache (LARP_V37_SHAPE_CACHE), moesuito-dev/porto#726: how long [`view_at`]'s answer for a record stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum V37Stands { WhileNoEntryMoves, Always, NotKept }
+
+// porto: V37 shape cache (LARP_V37_SHAPE_CACHE), moesuito-dev/porto#726: a table entry's while [`v37_moved`] stays; a constant or placed view's always (named whole, shapes are never let go); a mip handle's is not kept.
+pub(crate) fn v37_stands(generation: u32) -> V37Stands {
+    match generation >> KIND_SHIFT { 0 => V37Stands::WhileNoEntryMoves, CONSTANT | PLACED => V37Stands::Always, _ => V37Stands::NotKept }
 }
 
 /// Diagnostics: what the record at a handle names ([`named`]).
