@@ -19,6 +19,7 @@ Every measured baseline, diagnostic ranking, and A/B result on Porto's private l
 | _pending_ | M26 | _(main baseline)_ | A | _pending_ | `street` | _0/3_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | Initial 3x300 s fork `main` baseline (run on machine A) |
 | _pending_ | M26 | _(main baseline)_ | A | _pending_ | `balcony` | _0/3_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | Initial 3x300 s fork `main` baseline (run on machine A) |
 | 2026-12-07 | M25 | `LARP_M25_SPANS=1` (+ `LARP_M25_RT_OFF=1`) | A | `1441893` | `street`, `balcony` | 3+1 / 3+1 per scene | - | - | street 7, 7, 5 (RT off 5); balcony 7, 4, 5 (RT off 7) | - | - | Diagnostic ranking recorded: card ms per phase and pipeline, CPU ms per phase, RT ≈ 2.5 ms/frame of card time on both scenes ([porto#607](https://github.com/moesuito-dev/porto/issues/607)) |
+| 2026-12-06 | E15 | 16 GiB locked (`ram-hog.py`, `VirtualLock`) vs none | J (contributor) | `48cc11f` | `street`, `balcony` | 3/3 per arm per scene | street 35.0 -> 35.6; balcony 29.8 -> 29.0 (noise) | balcony ft95 40.6 -> 42.9, ft99 44.0 -> 47.2 | balcony worst 174.9 -> 451.2 ms | - | private 20.8/20.6 GB; WS 9.6 -> 7.0 (street) | Runs in 16 GB with a stated cost (paging) |
 
 ---
 
@@ -77,3 +78,31 @@ Copy the section below for each new baseline or interleaved A/B entry (newest en
 | CPU time with RT's dispatches dropped | 137 (−3 %) | 184 (+3 %, noise) |
 
 **Verdict:** `baseline recorded`. The street's per-pipeline ranking is stable; the balcony's is stable only for the passes that run once per frame (the view-dependent ones vary 20–60 % between runs). V18 orders its work by the card ranking, V21e its pass plan by the CPU per phase.
+
+## 2026-12-06 — E15: does larp run in 16 GB of RAM
+
+- **Task / PR:** `moesuito-dev/porto#31`, the runs in `moesuito-dev/porto#661` (`docs/plan/memory-study-larp-16gb.md`, which holds every run's row)
+- **Machine:** `J`, a contributor machine (RX 9070 XT, 32 GB); condition clean. A contributor-level verdict, not machine A's.
+- **Build:** `main@48cc11f` (`release`), the fork's v1.2.x base, `series-x`, 4K / scale 0.5, hardware RT on, frame generation off, frame limit 60, windowed; `LARP_V20_STATS=1` for larp's pool line.
+- **Switch:** none. The arms are the machine itself: `32` as it is, and `16` with `ram-hog.py` locking 16 GiB (`VirtualLock`) before the run and holding it to the end.
+- **Scene:** `street`, `balcony` (`3x300 s` per arm, interleaved 32, 16, 16, 32, 32, 16; one warm-up run per scene not counted).
+- **Warm check:** `0` pipelines made in every window; every boot loaded, with no crash and no held stall in the load ledger.
+- **Hard faults:** `typeperf` at 1 s beside each run (`Pages Input/sec`, `Page Reads/sec`); the harness does not record them.
+- **Contact sheets:** verified locally (captures not committed).
+
+| Metric (mean of 3) | street 32 | street 16 | balcony 32 | balcony 16 | Assessment |
+|---|---:|---:|---:|---:|---|
+| fps | 35.0 | 35.6 | 29.8 | 29.0 | noise |
+| ft95 (ms) | 33.8 | 33.7 | 40.6 | 42.9 | balcony +5.7 % |
+| ft99 (ms) | 37.8 | 38.8 | 44.0 | 47.2 | balcony +7.3 % |
+| Worst frame (ms) | 234.9 | 219.3 | 174.9 | 451.2 | one balcony run at 833.7 |
+| larp private median (GB) | 20.8 | 20.6 | 21.4 | 21.5 | unchanged |
+| larp working set median (GB) | 9.6 | 7.0 | 9.8 | 7.6 | trimmed |
+| Available memory, minimum (MB) | 13,171 | 235 | 13,463 | 358 | |
+| Pages input/s, mean | 928 | 3,598 | 257 | 3,013 | 4x / 12x |
+| larp on the card, median (MB) | 7,305 | 7,431 | 7,755 | 7,737 | unchanged |
+
+**Verdict:** `baseline recorded`. larp runs in 16 GB with a stated cost: the street is unchanged; on the balcony, the tail frames are 6–7 % longer and one run stalled for 0.83 s; in both scenes the cost is paging. 32 GB stays the comfortable target. **What this does not prove:**
+- machine A's rows;
+- the v1.3.0 base: a rerun is a follow-up only if a 16 GB user reports trouble (the orchestrator, porto#31);
+- per-pool retired and resident bytes (ADR 0043), which have no counterpart on larp yet.
