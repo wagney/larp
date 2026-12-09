@@ -201,7 +201,8 @@ fn read_here(
     after: &Cell<bool>,
 ) -> Result<Direct, Refusal> {
     let base = IMAGE_BASE.load(Ordering::Acquire) as u64;
-    reader::before_callback(&Process, base, ctx)?;
+    // V36 on: nothing is read before the callback but what `Site::callback` loads. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    if !larp_gpu::v36::on() { reader::before_callback(&Process, base, ctx)?; } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     // SAFETY: in place of the engine's draw, on the title's thread, with its context.
     let site = unsafe { DrawSite::new(base, ctx) };
     let dirty = site.callback()?;
@@ -211,6 +212,11 @@ fn read_here(
         instances: 1,
         first_vertex: start_vertex,
     };
+    if larp_gpu::v36::on() { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // SAFETY: as for `DrawSite::new` above: in place of the engine's draw at // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // V21d's call site, on the title's thread, with the context it passed. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        return unsafe { reader::read_at_call(base, ctx, counts, dirty, &direct::constant_of) }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     reader::read_direct(&Process, base, ctx, counts, dirty, &direct::constant_of)
 }
 

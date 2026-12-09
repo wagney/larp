@@ -15,6 +15,10 @@
 //!   reader runs before the call returns. The premise is about the object's
 //!   size, not about a read that follows: on a recorded call the title's
 //!   dispatch function does not run at all.
+//! - **V21d's context is the same object.** The draw at V21d's call site gets
+//!   the thread's current context from the same thread-local slot V21c's call
+//!   site loads it from (porto-re note, V21d's section), so the same span holds
+//!   (`crate::v21d_reader::read_at_call`).
 //! - **The heap globals are in the image's data**, mapped while the image is.
 //!
 //! The program block is not a plain range: its pointer has no such guarantee
@@ -54,7 +58,7 @@ pub fn on() -> bool {
         let on = switch_is_on(std::env::var(SWITCH).ok().as_deref());
         if on {
             tracing::info!(
-                "V36 plain read: on ({SWITCH}=1): V21c's reader loads the context directly at the call site"
+                "V36 plain read: on ({SWITCH}=1): V21c's and V21d's readers load the context directly at their call sites"
             );
         } else {
             tracing::info!("V36 plain read: off ({SWITCH} is not 1)");

@@ -67,6 +67,17 @@ const PROGRAM_TABLE_INDEX: u64 = 0x50;
 const PROGRAM_CONST_COUNT: usize = 0x57 - 0x50;
 const PROGRAM_SRV_COUNT: usize = 0x59 - 0x50;
 const PROGRAM_UAV_COUNT: usize = 0x5b - 0x50;
+/// V36: the program block's words the reader takes (the table layouts at // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// `+0x30..` to the root signature at `+0x80`), one checked read. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+const PROGRAM_WINDOW_AT: u64 = PROGRAM_TABLE_LAYOUT; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+const PROGRAM_WINDOW: usize = (PROGRAM_ROOT_SIGNATURE + 8 - PROGRAM_WINDOW_AT) as usize; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// V36: the pipeline entry's built byte to its pipeline word, one checked read. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+const ENTRY_WINDOW: usize = (ENTRY_PIPELINE + 8 - ENTRY_BUILT) as usize; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// V36: the target view's resource word to its handle word, one checked read. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+const VIEW_WINDOW_AT: u64 = VIEW_RESOURCE; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+const VIEW_WINDOW: usize = (VIEW_HANDLE + 8 - VIEW_WINDOW_AT) as usize; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// The program block read as one window, when the reader takes windows. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+type Block = Option<[u8; PROGRAM_WINDOW]>; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
 /// Table groups the program has root indices for.
 const TABLE_GROUPS: usize = 4;
 /// The targets: the views array, the depth view, the count, a view's
@@ -287,9 +298,24 @@ struct Reader<'a> {
     memory: &'a dyn Memory,
     base: u64,
     ctx: u64,
+    /// V36: adjacent fields off the context read as one window each. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    windows: bool, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
 }
 
 impl Reader<'_> {
+    /// V36: `W` bytes at `at` in one read when the reader takes windows; else none. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn window<const W: usize>(&self, at: u64) -> R<Option<[u8; W]>> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        if self.windows { self.bytes(at).map(Some) } else { Ok(None) } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    /// V36: the `N` bytes at `at`, from `window` (read at `window_at`) when // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    /// there is one, else read as before. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn taken<const N: usize, const W: usize>(&self, window: &Option<[u8; W]>, window_at: u64, at: u64) -> R<[u8; N]> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let Some(w) = window else { return self.bytes(at) }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let i = at.checked_sub(window_at).map(|i| i as usize).filter(|i| i + N <= W).ok_or(no("unreadable"))?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let mut b = [0; N]; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        b.copy_from_slice(&w[i..i + N]); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        Ok(b) // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     fn bytes<const N: usize>(&self, at: u64) -> R<[u8; N]> {
         let mut b = [0; N];
         self.memory
@@ -322,12 +348,15 @@ impl Reader<'_> {
         if entry == 0 {
             return Err(no("no ready-made pipeline"));
         }
-        let built = self.bytes::<1>(entry + ENTRY_BUILT)?[0] & 0x80 != 0;
-        let pipeline = self.u64(entry + ENTRY_PIPELINE)?;
+        let entry_w = self.window::<ENTRY_WINDOW>(entry + ENTRY_BUILT)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let [built] = self.taken(&entry_w, entry + ENTRY_BUILT, entry + ENTRY_BUILT)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let built = built & 0x80 != 0; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let pipeline = u64::from_le_bytes(self.taken(&entry_w, entry + ENTRY_BUILT, entry + ENTRY_PIPELINE)?); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
         if pipeline == 0 || (!built && self.field::<1>(WAIT_FOR_BUILT)? != [0]) {
             return Err(no("pipeline pending"));
         }
-        if self.u64(program + PROGRAM_ROOT_SIGNATURE)? == 0 {
+        let block: Block = self.window(program + PROGRAM_WINDOW_AT)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        if u64::from_le_bytes(self.taken(&block, program + PROGRAM_WINDOW_AT, program + PROGRAM_ROOT_SIGNATURE)?) == 0 { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
             return Err(no("no root signature"));
         }
         let view = self.word(VIEWS)?;
@@ -335,12 +364,13 @@ impl Reader<'_> {
         if count != 1 || view == 0 || self.word(DEPTH_VIEW)? != 0 {
             return Err(no("targets"));
         }
-        let target = self.u64(view + VIEW_HANDLE)?;
+        let view_w = self.window::<VIEW_WINDOW>(view + VIEW_WINDOW_AT)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let target = u64::from_le_bytes(self.taken(&view_w, view + VIEW_WINDOW_AT, view + VIEW_HANDLE)?); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
         if target == 0 {
             return Err(no("targets"));
         }
-        let target_resource = self.u64(view + VIEW_RESOURCE)?;
-        let target_format = self.bytes::<1>(view + VIEW_FORMAT)?[0];
+        let target_resource = u64::from_le_bytes(self.taken(&view_w, view + VIEW_WINDOW_AT, view + VIEW_RESOURCE)?); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let [target_format] = self.taken(&view_w, view + VIEW_WINDOW_AT, view + VIEW_FORMAT)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
         let target_size = le_words::<2>(&self.field::<8>(TARGET_SIZE)?);
         if self.field::<4>(VB_COUNT)? != [0; 4] || self.word(INPUT_LAYOUT)? != 0 {
             return Err(no("geometry"));
@@ -357,6 +387,7 @@ impl Reader<'_> {
         Ok(Head {
             list,
             program,
+            block, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
             pipeline,
             target,
             target_resource,
@@ -378,8 +409,8 @@ impl Reader<'_> {
     }
 
     /// The program's root indices; refused with root constants or root views.
-    fn root(&self, program: u64) -> R<[u8; 12]> {
-        let root: [u8; 12] = self.bytes(program + PROGRAM_TABLE_INDEX)?;
+    fn root(&self, program: u64, block: &Block) -> R<[u8; 12]> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let root: [u8; 12] = self.taken(block, program + PROGRAM_WINDOW_AT, program + PROGRAM_TABLE_INDEX)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
         if [PROGRAM_CONST_COUNT, PROGRAM_SRV_COUNT, PROGRAM_UAV_COUNT]
             .iter()
             .any(|&at| root[at] != 0)
@@ -433,8 +464,9 @@ impl Reader<'_> {
     }
 
     /// The slots of the table of `group` the flush would make, into `d`.
-    fn table_into(&self, d: &mut Direct, group: usize, constant_of: ConstantOf) -> R<()> {
-        let layout = self.u64(d.program + PROGRAM_TABLE_LAYOUT + group as u64 * 8)?;
+    fn table_into(&self, d: &mut Direct, group: usize, constant_of: ConstantOf, block: &Block) -> R<()> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let at = d.program + PROGRAM_TABLE_LAYOUT + group as u64 * 8; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let layout = u64::from_le_bytes(self.taken(block, d.program + PROGRAM_WINDOW_AT, at)?); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
         if layout == 0 {
             return Err(no("layout"));
         }
@@ -529,6 +561,7 @@ impl Reader<'_> {
 struct Head {
     list: u64,
     program: u64,
+    block: Block, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     pipeline: u64,
     target: u64,
     target_resource: u64,
@@ -540,10 +573,10 @@ struct Head {
 /// Before the callback: refuses what does not need the tables. Says whether
 /// the callback is due.
 pub fn before_callback(memory: &dyn Memory, base: u64, ctx: u64) -> R<bool> {
-    let r = Reader { memory, base, ctx };
+    let r = Reader { memory, base, ctx, windows: false }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     let head = r.head()?;
     let pending = r.at_call()?;
-    r.root(head.program)?;
+    r.root(head.program, &head.block)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     Ok(pending)
 }
 
@@ -558,9 +591,59 @@ pub fn read_direct(
     dirty: u64,
     constant_of: ConstantOf,
 ) -> R<Direct> {
-    let r = Reader { memory, base, ctx };
+    read_direct_in(Reader { memory, base, ctx, windows: false }, counts, dirty, constant_of) // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+} // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+/// V36: [`read_direct`] with the program block, the pipeline entry and the // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// target view each read as one window. With the switch on this is the only // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// read of the head, after the engine's callback (nothing is read before it but // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// what [`Site::callback`] loads). // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+pub fn read_direct_once( // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    memory: &dyn Memory, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    base: u64, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    ctx: u64, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    counts: Counts, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    dirty: u64, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    constant_of: ConstantOf, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+) -> R<Direct> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    read_direct_in(Reader { memory, base, ctx, windows: true }, counts, dirty, constant_of) // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+} // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+/// V36: [`read_direct_once`] at V21d's call site, by plain loads inside the // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// context span and the two heap globals ([`crate::v36::AtCall`]), the // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// checked path for everything else. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+#[doc = "# Safety"] // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// In place of the engine's draw at V21d's call site, on the title's thread, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// with the context it passed; `base` is its image's. That context is the // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// same thread-local current context V21c's call site passes (both load it // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// from the same thread-local slot; porto-re `notes/V36-plain-read-fields.md`, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+/// V21d's section), so it is at least [`crate::v36::CTX_SPAN`] long. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+pub unsafe fn read_at_call( // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    base: u64, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    ctx: u64, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    counts: Counts, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    dirty: u64, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    constant_of: ConstantOf, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+) -> R<Direct> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    // SAFETY: the caller's promise, as `AtCall::over_process` asks. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    match unsafe { crate::v36::AtCall::over_process(ctx, heap_globals(base)) } { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        Some(m) => read_direct_once(&m, base, ctx, counts, dirty, constant_of), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        None => read_direct_once(&crate::v21c_reader::Process, base, ctx, counts, dirty, constant_of), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+} // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+/// The image's view and sampler heap globals, for V36's plain ranges. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+fn heap_globals(base: u64) -> [u64; 2] { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    if base == 0 { return [0, 0]; } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    [base.wrapping_add(IMAGE_VIEW_HEAP), base.wrapping_add(IMAGE_SAMPLER_HEAP)] // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+} // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+/// The draw read whole from the head on, by `r`. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+fn read_direct_in(r: Reader, counts: Counts, dirty: u64, constant_of: ConstantOf) -> R<Direct> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    let base = r.base; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     let h = r.head()?;
-    let root = r.root(h.program)?;
+    let root = r.root(h.program, &h.block)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     let mut one = None;
     for (group, &root_index) in root[..TABLE_GROUPS].iter().enumerate() {
         if root_index != 0xff && one.replace((group, root_index)).is_some() {
@@ -605,7 +688,7 @@ pub fn read_direct(
         views: [DirectView::default(); VIEWS_MOST],
         constants: Constants::default(),
     };
-    r.table_into(&mut d, group, constant_of)?;
+    r.table_into(&mut d, group, constant_of, &h.block)?; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
     if d.count == 0 && d.constants.len == 0 {
         return Err(no("empty table"));
     }
@@ -1036,4 +1119,114 @@ mod tests {
         ctx[PENDING as usize / 8] = 4;
         assert_eq!(site.callback(), Ok(6));
     }
+
+    /// V36: memory that records each read; `plain` also refuses any read the // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    /// call-site ranges would not cover (a fault, on the real plain path). // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    struct Logged<'a> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        m: &'a Sparse, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        reads: std::cell::RefCell<Vec<(u64, usize)>>, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        plain: bool, // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    impl Memory for Logged<'_> { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        fn read(&self, at: u64, out: &mut [u8]) -> bool { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            if self.plain { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+                let in_ctx = at >= CTX && at + out.len() as u64 <= CTX + crate::v36::CTX_SPAN; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+                assert!(in_ctx || GLOBALS.contains(&at), "a plain load outside the ranges: {at:#x}"); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            self.reads.borrow_mut().push((at, out.len())); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            self.m.read(at, out) // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    const GLOBALS: [u64; 2] = [BASE + IMAGE_VIEW_HEAP, BASE + IMAGE_SAMPLER_HEAP]; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+    /// Real memory has every byte of the three windows; the sparse image only // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    /// the fields: the rest reads as zero. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn with_windows(mut m: Sparse) -> Sparse { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let program = u64::from_le_bytes(std::array::from_fn(|i| *m.0.get(&(CTX + PROGRAM + i as u64)).unwrap_or(&0))); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        for (at, len) in [ // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (program + PROGRAM_WINDOW_AT, PROGRAM_WINDOW), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (ENTRY + ENTRY_BUILT, ENTRY_WINDOW), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (VIEW + VIEW_WINDOW_AT, VIEW_WINDOW), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        ] { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            for i in 0..len as u64 { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+                m.0.entry(at + i).or_insert(0); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        m // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+    /// Switch on: the head read once after the callback, the context and the // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    /// globals plain, three windows checked; the same draw as the switch off. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn on(m: &Sparse) -> (R<Direct>, Vec<(u64, usize)>, Vec<(u64, usize)>) { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let plain = Logged { m, reads: Default::default(), plain: true }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let checked = Logged { m, reads: Default::default(), plain: false }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let at_call = crate::v36::AtCall::with(CTX, GLOBALS, &plain, &checked).expect("a context"); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let d = read_direct_once(&at_call, BASE, CTX, COUNTS, 0, &constant_of); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        (d, plain.reads.take(), checked.reads.take()) // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+    #[test] // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn v36_reads_the_same_draw_once_by_plain_loads() { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let m = with_windows(good()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let (d, plain, checked) = on(&m); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(d, read(&m)); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert!(d.is_ok()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // The head once: the list word once (the switch off reads it twice). // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(plain.iter().filter(|r| r.0 == CTX + LIST).count(), 1); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let off = Logged { m: &m, reads: Default::default(), plain: false }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        before_callback(&off, BASE, CTX).expect("before"); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        read_direct(&off, BASE, CTX, COUNTS, 0, &constant_of).expect("after"); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(off.reads.borrow().iter().filter(|r| r.0 == CTX + LIST).count(), 2); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // Nothing of the context or the globals is on the checked path. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert!(checked.iter().all(|&(at, _)| !(CTX..CTX + crate::v36::CTX_SPAN).contains(&at) && !GLOBALS.contains(&at))); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // The program block, the entry and the view: one read each. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(checked[..3], [ // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (ENTRY + ENTRY_BUILT, ENTRY_WINDOW), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (PROG + PROGRAM_WINDOW_AT, PROGRAM_WINDOW), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            (VIEW + VIEW_WINDOW_AT, VIEW_WINDOW), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        ]); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(checked.iter().filter(|r| (PROG..PROG + 0x1000).contains(&r.0)).count(), 1); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // The rest stays checked: the layout head and entries, the slot objects' handles, the records, the constants. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(checked[3], (LAYOUT, 0x18)); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert!(checked.contains(&(CB, 64))); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+    #[test] // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn v36_refuses_as_the_switch_off_does() { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let cases: [&dyn Fn(&mut Sparse); 8] = [ // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.put(CTX + LIST, 0), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.put(CTX + PROGRAM, 5), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.put(ENTRY + ENTRY_PIPELINE, 0), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.put(PROG + PROGRAM_ROOT_SIGNATURE, 0), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.put(VIEW + VIEW_HANDLE, 0), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.bytes(CTX + TOPOLOGY, &[0x11]), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.bytes(PROG + PROGRAM_TABLE_INDEX + PROGRAM_SRV_COUNT as u64, &[1]), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            &|m| m.put(CTX + TABLE_OVERRIDE + 8, 1), // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        ]; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        for change in cases { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            let mut m = good(); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            change(&mut m); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            let m = with_windows(m); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            let (d, ..) = on(&m); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            assert!(d.is_err()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+            assert_eq!(d, read(&m)); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+
+    #[test] // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    fn v36_a_pointer_outside_the_span_stays_checked_and_is_refused() { // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // A program pointer to unmapped memory: read on the checked path only // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // (`Logged`'s plain side would panic), and refused. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let far = 0x3_0000_0000; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let mut m = with_windows(good()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        m.put(CTX + PROGRAM, far); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let (d, plain, checked) = on(&m); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(d, Err(Refusal::Why("unreadable"))); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert!(plain.iter().all(|r| r.0 != far + PROGRAM_WINDOW_AT)); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert_eq!(checked.last(), Some(&(far + PROGRAM_WINDOW_AT, PROGRAM_WINDOW))); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        // A null or out-of-range context takes no plain range at all. // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        let none = Logged { m: &m, reads: Default::default(), plain: false }; // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert!(crate::v36::AtCall::with(0, GLOBALS, &none, &none).is_none()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+        assert!(crate::v36::AtCall::with(0x7fff_ffff_0000, GLOBALS, &none, &none).is_none()); // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
+    } // porto: V36 (LARP_V36_PLAIN_READ, off), moesuito-dev/porto#725
 }
