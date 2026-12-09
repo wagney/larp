@@ -20370,6 +20370,7 @@ pub(crate) mod pix_test_support {
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             v21c_dispatches: crate::v21c_direct::Dispatches::new(), // porto: V21c lost counter (moesuito-dev/porto#616)
+            v21d_draws: crate::v21d_direct::Draws::new(), // porto: V21d lost counter (LARP_V21D_PASS), moesuito-dev/porto#621.
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
