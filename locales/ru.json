@@ -494,6 +494,27 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "look.tab.porto": "Porto",
+    "look.section.porto": "Porto",
+    "menu.page.porto": "Porto",
+    "porto.section.porto": "Porto",
+    "porto.page_about.porto": "Собственные переключатели форка. Каждый можно выключить, а переменная, заданная до запуска, имеет приоритет.",
+    "porto.off": "выкл.",
+    "porto.on": "вкл.",
+    "porto.mb.512": "512 МБ",
+    "porto.mb.1024": "1024 МБ",
+    "porto.mb.2048": "2048 МБ",
+    "porto.display_paced.help": "Темп вывода генерации кадров (V27)",
+    "porto.fg_output_cap.help": "Ограничение вывода генерации кадров (V27; по умолчанию вкл.)",
+    "porto.fg_pacing.help": "Темп генерации кадров (по умолчанию вкл.)",
+    "porto.antilag2.help": "Anti-Lag 2 (AMD)",
+    "porto.v21c_pass.help": "Нативная запись первого вычислительного прохода (V21c; по умолчанию вкл.)",
+    "porto.zlib_cache.help": "Кэш декодированного zlib (по умолчанию вкл.; ~11 ГБ на диске)",
+    "porto.amd_only_copy.help": "Декодировать копию в обработчике сбоев (AMD)",
+    "porto.low_room_mb.help": "Место ниже 4 ГиБ, зарезервированное для 32-битных запросов",
+    "porto.about.environment": "Задано {0}={1} до запуска: измените это вне игры.",
+    "porto.about.now": "Действует сразу.",
+    "porto.about.next_start": "Действует при следующем запуске."
   }
 }
