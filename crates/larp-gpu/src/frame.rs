@@ -50,6 +50,30 @@ fn even_pacing() -> bool {
     })
 }
 
+/// porto: evaluation switch for porto#702 idea 2, off by default: return instead
+/// of sleeping zero on an already-due wait. `LARP_702_SKIP_ZERO_SLEEP=1`
+/// turns it on; the default keeps larp's `sleep(0)` on that path.
+fn skip_zero_sleep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_702_SKIP_ZERO_SLEEP").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame pacing: a due wait (wait == 0) returns without sleeping (LARP_702_SKIP_ZERO_SLEEP=1)");
+        }
+        on
+    })
+}
+
+/// Applies the `LARP_702_SKIP_ZERO_SLEEP` evaluation switch to a computed
+/// sleep `dur`: on, a zero sleep is returned at once; off, `dur` is unchanged.
+fn sleep_for(dur: Duration, skip_zero: bool) -> Duration {
+    if skip_zero && dur.is_zero() {
+        Duration::ZERO
+    } else {
+        dur
+    }
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -230,11 +254,21 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    let skip_zero = skip_zero_sleep(); // porto: porto#702 idea 2 (LARP_702_SKIP_ZERO_SLEEP)
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
+    } else if skip_zero && wait.is_zero() { // porto: porto#702 idea 2 (LARP_702_SKIP_ZERO_SLEEP)
+        last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            let target = begun.map_or(now, |b| b + clock_interval());
+            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now });
+        }
+        S_OK
     } else {
-        std::thread::sleep(wait);
+        std::thread::sleep(sleep_for(wait, skip_zero)); // porto: porto#702 idea 2 (LARP_702_SKIP_ZERO_SLEEP)
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
@@ -293,4 +327,22 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_zero_sleep_keeps_everything_when_off() {
+        assert_eq!(sleep_for(Duration::ZERO, false), Duration::ZERO);
+        assert_eq!(sleep_for(Duration::from_millis(2), false), Duration::from_millis(2));
+    }
+
+    #[test]
+    fn skip_zero_sleep_only_shortens_a_zero_wait() {
+        assert_eq!(sleep_for(Duration::ZERO, true), Duration::ZERO);
+        assert_eq!(sleep_for(Duration::from_millis(2), true), Duration::from_millis(2));
+        assert_eq!(sleep_for(Duration::from_nanos(1), true), Duration::from_nanos(1));
+    }
 }
