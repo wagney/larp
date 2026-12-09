@@ -281,6 +281,8 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::v21d::install(image.base(), image.info().size_of_image as usize) }; // porto: V21d probe hook and recorder (LARP_V21D_PROBE, LARP_V21D_PASS, off)
     // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::seam::install(image.base()) }; // porto: V35 skip-capable seam dispatcher (LARP_V35_DISPATCHER, off), moesuito-dev/porto#716.
+    // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::e25_hook::install(image.base()) }; // porto: E25 wrapper counters (LARP_E25_PROBE, off), moesuito-dev/porto#679.
     let late = LateDlls {
         host: resolver.host.clone(),

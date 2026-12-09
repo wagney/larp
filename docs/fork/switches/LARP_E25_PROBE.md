@@ -4,7 +4,7 @@
 - **Task:** E25 (moesuito-dev/porto#679)
 - **Owner:** @LightzzN0C0DE
 - **PR:** #66
-- **Expires:** 2026-12-20 (M26 merged 2026-12-06, +14 days)
+- **Expires:** 2026-12-20 (handed off to `LARP_V35_DISPATCHER` under V35 / moesuito-dev/porto#716; standalone `e25_hook` path stands down when `LARP_V35_DISPATCHER=1`)
 - **Menu:** no
 
 Counters only (`crates/larp-gpu/src/e25.rs`, `crates/larp-hle/src/e25_hook.rs`); it changes no drawn output.

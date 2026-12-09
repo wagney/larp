@@ -18485,6 +18485,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::e27::presented(); // porto: E27 (LARP_E27_PROBE), moesuito-dev/porto#694.
     crate::v31::end_frame(); // porto: V31 probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
     crate::e28::end_frame(); // porto: E28 probe (LARP_E28_PROBE, off), moesuito-dev/porto#713.
+    crate::v35::end_frame(); // porto: V35 seam dispatcher cost report (LARP_V35_DISPATCHER, off), moesuito-dev/porto#716.
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;

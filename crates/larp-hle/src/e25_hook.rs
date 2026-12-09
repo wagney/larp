@@ -144,9 +144,14 @@ const PLACES: [(&str, u32, u32, &str); 16] = [
 ];
 
 /// Where wrapper `name` is and the hash its entry window must have.
-fn place_of(name: &str) -> Option<(u32, u32, &'static str)> {
+pub(crate) fn place_of(name: &str) -> Option<(u32, u32, &'static str)> { // porto: V35 reuses E25's wrapper place table, moesuito-dev/porto#716.
     let &(_, rva, len, hex) = PLACES.iter().find(|p| p.0 == name)?;
     Some((rva, len, hex))
+}
+
+/// Prologue byte length for wrapper `name` in the reference build.
+pub(crate) fn prologue_len(name: &str) -> Option<usize> { // porto: V35 reuses E25's prologue table, moesuito-dev/porto#716.
+    PROLOGUE.iter().find(|p| p.0 == name).map(|&(_, n)| n)
 }
 
 /// Return stub address for E28's sampled entry-to-return timing (0 when off).
@@ -199,6 +204,9 @@ const BEFORE: [callhook::Before; 16] = [
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
+    if larp_gpu::v35::on() { // porto: V35 seam dispatcher owns the 16 entries (Rule 10), moesuito-dev/porto#716.
+        return; // porto: V35
+    } // porto: V35
     let e25_on = e25::on();
     let e28_on = e28::announce(); // porto: E28 (LARP_E28_PROBE, off), moesuito-dev/porto#713.
     let e29_on = e29::announce(); // porto: E29 (LARP_E29_CENSUS, off), moesuito-dev/porto#717.

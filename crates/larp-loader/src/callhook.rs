@@ -46,6 +46,11 @@ pub struct Regs {
 
 /// Called before the hooked code, with the saved registers.
 pub type Before = unsafe extern "C" fn(*mut Regs);
+/// Called before a skip-capable entry hook, with the saved registers.
+/// Returns `0` to run the original function via the relocated prologue, or
+/// non-zero to skip the original function and return directly to the caller
+/// with `(*regs).rax` as the return value.
+pub type Dispatch = unsafe extern "C" fn(*mut Regs) -> u8; // porto: V35 skip-capable seam dispatcher (LARP_V35_DISPATCHER), moesuito-dev/porto#716.
 /// Called when a function whose return an [`after_stub`] took returns:
 /// its `rax`, and the slot to write the real return address into.
 pub type After = unsafe extern "C" fn(u64, *mut u64);
@@ -77,6 +82,48 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
     c.extend((resume as u64).to_le_bytes());
+    c
+}
+
+/// Skip-capable entry thunk (porto V35, moesuito-dev/porto#716): saves
+/// volatile registers, flags, and xmm0-5; calls `dispatch(*mut Regs) -> u8`.
+/// If `al == 0`, restores everything, runs `replaced`, and jumps to `resume`.
+/// If `al != 0`, restores everything (with `rax` taken from `Regs::rax`) and
+/// executes `ret`, skipping the original function cleanly.
+fn dispatch_thunk(dispatch: usize, replaced: &[u8], resume: usize) -> Vec<u8> { // porto: V35
+    let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
+    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
+    }
+    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]
+    c.extend([0x48, 0xB8]);
+    c.extend((dispatch as u64).to_le_bytes()); // mov rax, dispatch
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0x84, 0xC0]); // test al, al
+    let jnz_pos = c.len();
+    c.extend([0x0F, 0x85, 0, 0, 0, 0]); // jnz rel32 -> skip_path
+
+    // Pass-through path: restore all registers, run relocated prologue, jump to resume.
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]);
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]);
+    c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+
+    // Skip path: patch jnz rel32, restore registers (including consumer's rax), ret.
+    let skip_pos = c.len();
+    let rel = (skip_pos - (jnz_pos + 6)) as i32;
+    c[jnz_pos + 2..jnz_pos + 6].copy_from_slice(&rel.to_le_bytes());
+    for x in 0..6u8 {
+        c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]);
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]);
+    c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    c.push(0xC3); // ret
     c
 }
 
@@ -179,6 +226,31 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
     let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
+}
+
+/// Skip-capable entry hook (porto V35, moesuito-dev/porto#716): patches `entry`
+/// (verifying `prologue` first) to jump to a [`dispatch_thunk`] that calls
+/// `dispatch`. Returning `0` runs the original function via the relocated
+/// prologue; returning non-zero skips the original and returns `regs.rax`.
+///
+/// # Safety
+/// `entry` is mapped code that no thread runs yet, and no code jumps into the
+/// middle of `prologue`.
+pub unsafe fn hook_entry_dispatch(entry: usize, prologue: &[u8], dispatch: Dispatch) -> Result<()> { // porto: V35
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let thunk = place(entry, &dispatch_thunk(dispatch as usize, prologue, entry + prologue.len()))?;
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);

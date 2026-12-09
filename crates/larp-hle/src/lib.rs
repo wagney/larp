@@ -42,6 +42,7 @@ pub mod spatial_fallback;
 pub mod vehicle;
 pub mod v25; // porto: V25's probe (LARP_V25_PROBE), moesuito-dev/porto#658.
 pub mod e25_hook; // porto: E25 wrapper entry counters (LARP_E25_PROBE), moesuito-dev/porto#679.
+pub mod seam; // porto: V35 one-dispatcher-per-seam-wrapper (LARP_V35_DISPATCHER, off), moesuito-dev/porto#716.
 pub mod e26; // porto: E26's settings dump (LARP_E26_DUMP), moesuito-dev/porto#691.
 pub mod v21d; // porto: V21d's probe hook (LARP_V21D_PROBE), moesuito-dev/porto#621.
 
@@ -85,6 +86,7 @@ pub use larp_gpu::wcheap;
 pub use larp_gpu::v31; // porto: V31's counters-only probe (LARP_V31_PROBE, off), moesuito-dev/porto#681.
 pub use larp_gpu::e28; // porto: E28's seam-reach timers and tag-only phase mode (LARP_E28_PROBE, LARP_PHASE_TAG, off), moesuito-dev/porto#713.
 pub use larp_gpu::e29; // porto: E29 plain-load context reader and shape census (LARP_E29_CENSUS, off), moesuito-dev/porto#717.
+pub use larp_gpu::v35; // porto: V35 seam dispatcher state, owner token, and cost sampler (LARP_V35_DISPATCHER, off), moesuito-dev/porto#716.
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;

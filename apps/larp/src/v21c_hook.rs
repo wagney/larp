@@ -173,6 +173,7 @@ fn compare_direct(ctx: u64, x: u64, y: u64, z: u64) -> u64 {
         |direct| flush_and_record(ctx, direct),
         || {
             v21c::site_enter();
+            let _v35_owner = larp_hle::v35::on().then(larp_hle::v35::acquire_owner); // porto: V35
             let r = original()(ctx, x, y, z);
             v21c::site_leave();
             r
@@ -215,6 +216,7 @@ extern "system" fn hook(ctx: u64, x: u64, y: u64, z: u64) -> u64 {
     } else if v5_pass && v21c::direct::is_time() {
         let started = Instant::now();
         v21c::site_enter();
+        let _v35_owner = larp_hle::v35::on().then(larp_hle::v35::acquire_owner); // porto: V35
         let result = original()(ctx, x, y, z);
         v21c::site_leave();
         v21c::direct::note_original(started.elapsed().as_nanos() as u64);
@@ -222,6 +224,7 @@ extern "system" fn hook(ctx: u64, x: u64, y: u64, z: u64) -> u64 {
     }
     let original = original();
     v21c::site_enter();
+    let _v35_owner = larp_hle::v35::on().then(larp_hle::v35::acquire_owner); // porto: V35
     // With the recorder on, only the V5 pass is compared (above), so that every
     // V5 comparison is one the recorder took part in.
     let result = if v21b::is_armed(Site::V5) && !recording() {

@@ -47,6 +47,7 @@ extern "system" fn hook_v6(ctx: u64, vertices: u32, start_vertex: u32) -> u64 {
     // SAFETY: `ORIGINAL_V6` holds `base + THUNK_RVA`, stored before patching.
     let original: DrawThunk =
         unsafe { std::mem::transmute::<usize, DrawThunk>(ORIGINAL_V6.load(Ordering::Acquire)) };
+    let _v35_owner = larp_gpu::v35::on().then(larp_gpu::v35::acquire_owner); // porto: V35 owner token (ADR 0055 #3), moesuito-dev/porto#716.
     match direct::mode() {
         Some(Mode::Direct) => return direct_call(ctx, vertices, start_vertex, original),
         Some(Mode::Time) => {
